@@ -565,6 +565,15 @@ $(B)/test_vibration: tools/test_vibration.c runtime/hle/vibration.c runtime/vibr
 test-vibration: $(B)/test_vibration
 	$(B)/test_vibration
 
+$(B)/test_dualsense_fx: tools/test_dualsense_fx.c runtime/hle/dualsense_fx.c runtime/dualsense.h runtime/settings.h
+	@mkdir -p $(B)
+	$(CC) -O1 $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_dualsense_fx.c -lpthread -lm
+
+test-dualsense-fx: $(B)/test_dualsense_fx
+	$(B)/test_dualsense_fx
+
+.PHONY: test-dualsense-fx
+
 .PHONY: test-vibration
 
 $(B)/test_prof: tools/test_prof.c runtime/prof.c runtime/prof_sampler.c runtime/prof.h runtime/rt.h

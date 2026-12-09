@@ -32,6 +32,8 @@ bool prof_toggle(void) { return false; }
 bool menu_cursor_free(void) { return freed; }
 void vibration_update(SDL_Gamepad *p, bool focused) { (void)p; (void)focused; }
 void vibration_pad_closed(SDL_Gamepad *p) { (void)p; }
+void dualsense_frame(bool menu) { (void)menu; }
+bool dualsense_trigger_pulled(SDL_Gamepad *p, int s, int a, bool *o) { (void)p, (void)s, (void)a, (void)o; return false; }
 void motion_tilt_held(bool held) { motion_tilt = held; }
 bool pc_gyro_keyboard_active(void) { return gyro_active; }
 void motion_keyboard(int p,int r,int y,bool reset) { gyro_pitch=p;gyro_roll=r;gyro_yaw=y;gyro_reset=reset; }

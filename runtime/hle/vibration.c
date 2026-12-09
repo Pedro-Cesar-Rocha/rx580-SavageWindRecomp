@@ -7,6 +7,7 @@
 
 #include "../hle.h"
 #include "../vibration.h"
+#include "../dualsense.h"
 #include "../settings.h"
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -44,6 +45,13 @@ VibrationValue vibration_get(uint32_t handle) {
     if (i >= 0 && permitted && g_settings.rumble) v = values[i];
     pthread_mutex_unlock(&lock);
     return v;
+}
+
+// The values the game sent last to the left and the right device, neutral while vibration is off or not permitted
+void vibration_values(VibrationValue out[2]) {
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 2; i++) out[i] = permitted && g_settings.rumble ? values[i] : (VibrationValue){0, 160, 0, 320};
+    pthread_mutex_unlock(&lock);
 }
 
 void vibration_clear(void) {
@@ -115,6 +123,7 @@ static void *rumble_worker(void *arg) {
 
 void vibration_pad_closed(SDL_Gamepad *gone) {
     if (!gone) return;
+    dualsense_pad_closed(gone);
     pthread_mutex_lock(&rumble_lock);
     if (req_pad == gone) {
         req_pad = NULL;
@@ -136,6 +145,9 @@ void vibration_update(SDL_Gamepad *pad, bool focused) {
     static uint16_t last_low, last_high;
     static uint64_t last_ms;
     if (!pad || !focused || !g_settings.rumble) vibration_clear();
+    // A DualSense by cable plays the game's values on its actuators itself (runtime/hle/dualsense.c): SDL's rumble
+    // stays off then (a rumble other than 0 would turn its audio-driven haptics off)
+    bool hd = dualsense_update(pad, focused);
     bool changed = pad != last_pad;
     if (changed) {
         last_pad = pad;
@@ -145,8 +157,9 @@ void vibration_update(SDL_Gamepad *pad, bool focused) {
     if (!pad) return;
     pthread_mutex_lock(&lock);
     float scale = (float)g_settings.rumble_strength / 100.0f;
-    uint16_t low = focused && permitted && g_settings.rumble ? (uint16_t)lroundf(fmaxf(values[0].low_amplitude, values[1].low_amplitude) * scale * 65535) : 0;
-    uint16_t high = focused && permitted && g_settings.rumble ? (uint16_t)lroundf(fmaxf(values[0].high_amplitude, values[1].high_amplitude) * scale * 65535) : 0;
+    bool on = !hd && focused && permitted && g_settings.rumble;
+    uint16_t low = on ? (uint16_t)lroundf(fmaxf(values[0].low_amplitude, values[1].low_amplitude) * scale * 65535) : 0;
+    uint16_t high = on ? (uint16_t)lroundf(fmaxf(values[0].high_amplitude, values[1].high_amplitude) * scale * 65535) : 0;
     pthread_mutex_unlock(&lock);
     uint64_t now = SDL_GetTicks();
     // A short lease stops the motors if the event loop stalls; refresh unchanged effects while it is alive.

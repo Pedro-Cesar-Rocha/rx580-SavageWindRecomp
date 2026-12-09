@@ -113,6 +113,10 @@ typedef struct {
     int vsync;           // VSYNC_*
     bool rumble;         // controller vibration
     int rumble_strength; // vibration intensity percent: 10..100 (default 100)
+    bool ds_haptics;     // a DualSense (cable or Bluetooth) plays the game's HD Rumble on its actuators (runtime/hle/dualsense.c)
+    bool ds_effects;     // ... and haptic effects made from the game's sounds (runtime/hle/dualsense_fx.c)
+    bool ds_triggers;    // DualSense adaptive triggers in play: R2 a bowstring that draws past its give, L2 the shield's click
+    bool ds_lightbar;    // DualSense light bar: what Link goes through (hurt, low hearts, a Guardian's aim, the runes)
     bool freecam_sticks; // both stick clicks together turn the free camera on and off (hle/input.c)
     int gpu;             // Vulkan adapter index from the startup log; -1: automatic (restart required)
     bool quick_drop;      // native dropping from the quick equipment selector

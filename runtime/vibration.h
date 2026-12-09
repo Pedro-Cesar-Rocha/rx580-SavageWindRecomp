@@ -8,6 +8,7 @@ typedef struct SDL_Gamepad SDL_Gamepad;
 
 void vibration_send(uint32_t handle, const VibrationValue *value);
 VibrationValue vibration_get(uint32_t handle);
+void vibration_values(VibrationValue out[2]);  // the left and the right device's values (runtime/hle/dualsense.c)
 void vibration_permit(bool permitted);
 bool vibration_permitted(void);
 void vibration_clear(void);

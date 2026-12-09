@@ -23,6 +23,7 @@
 #include "../motion.h"
 #include "../pc_gyro_scene.h"
 #include "../vibration.h"
+#include "../dualsense.h"
 #include "../framepace.h"
 #include "../prof.h"
 #include "../pc_cursor.h"
@@ -197,8 +198,13 @@ static void recompute_pad(void) {
     if (pad && !host_test) {
         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
             if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)i)) host |= 1u << i;
-        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
-        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
+        // (a DualSense's adaptive triggers: pulled where the effect gives, runtime/hle/dualsense.c)
+        for (int side = 0; side < 2; side++) {
+            int axis = SDL_GetGamepadAxis(pad, side ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+            bool pulled;
+            if (!dualsense_trigger_pulled(pad, side, axis, &pulled)) pulled = axis > 16000;
+            if (pulled) host |= 1u << (side ? PADB_RTRIGGER : PADB_LTRIGGER);
+        }
     }
     {   // The free camera (hle/freecam.c): both stick clicks together turn it on and off (with the Controls option off they
         // only turn it off); while it is on the controller moves it and the game sees the controller at rest
@@ -342,6 +348,7 @@ void input_cam_frame(float ratio) {
     pc_cursor_frame();
     pc_menu_active = framepace_menu_ui() || framepace_title_ui() || pc_cursor_active();
     if (pc_menu_active) pc_bow_wanted = false;
+    dualsense_frame(pc_menu_active);  // (the DualSense's triggers: slack or not)
     pc_gyro_scene_tick();
     if (dualstick_on()) {  // (ratio: this frame's length in 30 fps frames)
         uint64_t held = pad_buttons;
@@ -447,8 +454,17 @@ int rt_cam_pitch(float *y) {
 
 // tools/patches.py _cam_pitch_aim: CameraAiming's scale for the vertical part (float bits): its latStickScale, or,
 // from the mouse, its lngStickScale (the horizontal part's)
+static _Atomic uint64_t aim_cam_ns;  // (the bow's camera, CameraAiming - latStickScale 1, not a held item's 1.5)
 uint32_t rt_cam_pitch_scale(uint32_t lat, uint32_t lng) {
+    float l;
+    memcpy(&l, &lat, 4);
+    if (l < 1.25f) aim_cam_ns = plat_now_ns();
     return cam_mouse && cam_native_on() ? lng : lat;
+}
+// The bow's camera (or its scope) ran in the last 150 ms: Link aims (runtime/hle/dualsense.c: R2's bowstring)
+bool input_aiming(void) {
+    uint64_t t = aim_cam_ns;
+    return t && plat_now_ns() - t < 150000000ull;
 }
 
 // A left-button drag in the inventory's Rotate mode, with the PC pointer on (runtime/pc_cursor.c): the drag turns Link

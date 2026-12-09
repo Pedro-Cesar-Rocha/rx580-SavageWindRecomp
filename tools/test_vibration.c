@@ -6,6 +6,8 @@
 #include "../runtime/services/hid_set.c"
 
 Settings g_settings = {.rumble = true, .rumble_strength = 100};
+bool dualsense_update(SDL_Gamepad *pad, bool focused) { (void)pad; (void)focused; return false; }  // (no DualSense)
+void dualsense_pad_closed(SDL_Gamepad *pad) { (void)pad; }
 
 static uint64_t now;
 static unsigned calls;

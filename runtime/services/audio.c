@@ -15,6 +15,7 @@
 #include "../ipc.h"
 #include "../prof.h"
 #include "../shrine_sensor.h"
+#include "../dualsense.h"
 
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
@@ -1268,6 +1269,7 @@ static void sdk_sensor_volume(uint64_t list) {
 static void sdk_process(Cpu *c) {
     uint64_t list = *(const uint64_t *)(uintptr_t)c->x[0], lr = c->x[30];
     sdk_sensor_volume(list);
+    dualsense_fx_sounds(list);  // (the DualSense's haptic effects: the sounds starting in this list)
     g_sdk_process(c);
     c->x[30] = lr;
     sdk_take_sink(&g_sdkren, list);

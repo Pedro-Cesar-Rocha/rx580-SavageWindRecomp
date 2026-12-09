@@ -25,6 +25,7 @@
 #include "../romfs_image.h"
 #include "../settings.h"
 #include "../shrine_sensor.h"
+#include "../dualsense.h"
 #include "archive.h"
 #include "fs_layout.h"
 #include "save_profiles.h"
@@ -1400,6 +1401,7 @@ static void rom_index(void) {
     rstb_patch(fmeta, foff, fsz);
     haze_patch();
     shrine_sensor_note();
+    if (R == &images[0]) dualsense_fx_load(g_romfs_dir);  // (the DualSense's haptic effects: their sounds, read aside)
     if (R->ov_n) LOG("[fs] overlay: %d romfs files replaced\n", R->ov_n);
     if (R->ov_meta) { R->patches[R->npatches++] = (Patch){R->ov_meta_off, R->ov_meta_size, R->ov_meta}; }
     add_new_files(h, dmeta, dsz, fsz);

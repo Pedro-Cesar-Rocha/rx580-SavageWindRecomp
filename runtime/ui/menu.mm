@@ -1615,6 +1615,19 @@ static void tab_about(void) {
                        "100% is the game's own."))
             g_settings.rumble_strength = (int)r;
     }
+    opt_toggle("DualSense haptics", &g_settings.ds_haptics, true,
+               "The game's HD Rumble plays on the DualSense's haptic motors at the Switch's own frequencies, left "
+               "and right apart, by USB cable or Bluetooth.");
+    if (g_settings.ds_haptics)
+        opt_toggle("DualSense haptic effects", &g_settings.ds_effects, true,
+                   "Effects made from the game's own sounds: footsteps on each kind of ground, landings, "
+                   "climbing, hooves, the bow, the shield, swimming, the paraglider, rain, thunder and explosions.");
+    opt_toggle("DualSense adaptive triggers", &g_settings.ds_triggers, true,
+               "R2 is a bowstring: pull it past where it gives to draw, let it come back to shoot. L2 clicks to "
+               "raise the shield. The horse, climbing and the runes are felt in them too. Slack in menus.");
+    opt_toggle("DualSense light bar", &g_settings.ds_lightbar, true,
+               "The light bar shows what Link goes through: red when he is hurt or his hearts run low, a "
+               "Guardian taking aim, his runes, fire, frost and shocks.");
     opt_toggle("Free camera with both sticks", &g_settings.freecam_sticks, true,
                "Clicking both sticks together turns the free camera on and off. Home on the keyboard always does. "
                "While it's on: F8 or d-pad up changes the filter, [ and ] or d-pad left and right the hour, F7 or "

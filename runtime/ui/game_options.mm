@@ -1101,6 +1101,28 @@ void build_items(void) {
                             RUMBLE_STRENGTH_DEFAULT_INDEX);
     it_rumble.value_off = [](const Item &, int) { return !g_settings.rumble; };
     v.push_back(it_rumble);
+    v.push_back(toggle(P_CONTROLS, "DualSense haptics",
+                       "The game's HD Rumble plays on the DualSense's haptic motors at the Switch's own frequencies, left "
+                       "and right apart, by USB cable or Bluetooth.",
+                       [](const Item &) { return (int)g_settings.ds_haptics; },
+                       [](const Item &, int x) { g_settings.ds_haptics = x; }, 1));
+    Item it_effects = toggle(P_CONTROLS, "DualSense haptic effects",
+                             "Effects made from the game's own sounds: footsteps on each kind of ground, landings, "
+                             "climbing, hooves, the bow, the shield, swimming, the paraglider, rain, thunder and explosions.",
+                             [](const Item &) { return (int)g_settings.ds_effects; },
+                             [](const Item &, int x) { g_settings.ds_effects = x; }, 1);
+    it_effects.value_off = [](const Item &, int) { return !g_settings.ds_haptics; };
+    v.push_back(it_effects);
+    v.push_back(toggle(P_CONTROLS, "DualSense adaptive triggers",
+                       "R2 is a bowstring: pull it past where it gives to draw, let it come back to shoot. L2 clicks to "
+                       "raise the shield. The horse, climbing and the runes are felt in them too. Slack in menus.",
+                       [](const Item &) { return (int)g_settings.ds_triggers; },
+                       [](const Item &, int x) { g_settings.ds_triggers = x; }, 1));
+    v.push_back(toggle(P_CONTROLS, "DualSense light bar",
+                       "The light bar shows what Link goes through: red when he is hurt or his hearts run low, a "
+                       "Guardian taking aim, his runes, fire, frost and shocks.",
+                       [](const Item &) { return (int)g_settings.ds_lightbar; },
+                       [](const Item &, int x) { g_settings.ds_lightbar = x; }, 1));
     v.push_back(toggle(P_CONTROLS, "Free camera with both sticks",
                        "Clicking both sticks together turns the free camera on and off. Home on the keyboard always does. "
                        "While it's on: F8 or d-pad up changes the filter, [ and ] or d-pad left and right the hour, F7 or "

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dualsense.h"
 #include "settings.h"
 
 // The damage multipliers: d percent of a loss, rounded, and at least 1 while there is a loss
@@ -25,6 +26,7 @@ uint32_t rt_life_cost(uint32_t cost, int32_t life, int whose) {
         return pct == 100 || (int32_t)cost <= 0 ? cost : (uint32_t)((uint64_t)cost * (uint32_t)pct / 100);
     }
     if (whose == LIFE_LINK || (int32_t)cost <= 0) return cost;
+    dualsense_hit(cost);  // (a blow landed: the DualSense feels it, runtime/hle/dualsense.c)
     if (g_settings.one_hit_kill) return life > (int32_t)cost ? (uint32_t)life : cost;
     return (uint32_t)scaled((int32_t)cost, g_settings.damage_dealt);
 }
@@ -39,6 +41,7 @@ int rt_keep_wear(uint32_t type, int32_t newv, int32_t oldv) {
 // _link_life): God mode keeps the old one, the multiplier scales the loss.
 int32_t rt_link_life(int32_t oldv, int32_t newv) {
     if (newv >= oldv) return newv;
+    dualsense_hurt(oldv - newv);  // (the blow, felt on the DualSense even in God mode)
     if (g_settings.god_mode) return oldv;
     int32_t v = oldv - scaled(oldv - newv, g_settings.damage_taken);
     return v < 0 ? 0 : v;
@@ -48,6 +51,7 @@ int32_t rt_link_life(int32_t oldv, int32_t newv) {
 uint32_t rt_stamina(uint32_t oldv, uint32_t newv) {
     float o, n;
     memcpy(&o, &oldv, 4), memcpy(&n, &newv, 4);
+    if (n <= 0 && o > 0 && !g_settings.infinite_stamina) dualsense_exhausted();  // (out of breath)
     return g_settings.infinite_stamina && n < o ? oldv : newv;
 }
 

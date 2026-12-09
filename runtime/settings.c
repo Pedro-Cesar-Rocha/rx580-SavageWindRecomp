@@ -30,6 +30,10 @@ Settings g_settings = {
     .shrine_sensor_volume = 100,
     .rumble = true,
     .rumble_strength = RUMBLE_STRENGTH_DEFAULT,
+    .ds_haptics = true,
+    .ds_effects = true,
+    .ds_triggers = true,
+    .ds_lightbar = true,
     .freecam_sticks = true,
     .damage_taken = 100,
     .damage_dealt = 100,
@@ -431,6 +435,10 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) != 0;
         else if (!strcmp(key, "rumble_strength")) g_settings.rumble_strength = atoi(val);
+        else if (!strcmp(key, "ds_haptics")) g_settings.ds_haptics = atoi(val) != 0;
+        else if (!strcmp(key, "ds_effects")) g_settings.ds_effects = atoi(val) != 0;
+        else if (!strcmp(key, "ds_triggers")) g_settings.ds_triggers = atoi(val) != 0;
+        else if (!strcmp(key, "ds_lightbar")) g_settings.ds_lightbar = atoi(val) != 0;
         else if (!strcmp(key, "freecam_sticks")) g_settings.freecam_sticks = atoi(val) != 0;
         else if (!strcmp(key, "quick_drop")) g_settings.quick_drop = atoi(val) != 0;
         else if (!strcmp(key, "quick_sort")) g_settings.quick_sort = atoi(val) != 0;
@@ -789,6 +797,10 @@ void settings_save(void) {
     fprintf(f, "frame_generation = %d\n", g_settings.frame_gen ? 1 : 0);
     fprintf(f, "rumble = %d\n", g_settings.rumble);
     fprintf(f, "rumble_strength = %d\n", g_settings.rumble_strength);
+    fprintf(f, "ds_haptics = %d\n", g_settings.ds_haptics);
+    fprintf(f, "ds_effects = %d\n", g_settings.ds_effects);
+    fprintf(f, "ds_triggers = %d\n", g_settings.ds_triggers);
+    fprintf(f, "ds_lightbar = %d\n", g_settings.ds_lightbar);
     fprintf(f, "freecam_sticks = %d\n", g_settings.freecam_sticks);
     fprintf(f, "quick_drop = %d\n", g_settings.quick_drop);
     fprintf(f, "quick_sort = %d\n", g_settings.quick_sort);

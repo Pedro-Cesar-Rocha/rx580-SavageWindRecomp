@@ -471,6 +471,10 @@ static void style_init(void) {
 // The fonts, with the menu language's glyphs that Latin fonts lack merged in (runtime/ui/i18n.mm); made again when the
 // menu language changes (fonts_follow_language).
 static int g_fonts_lang = -1;
+// The fonts are made at their sizes for a 1080p output times this (the output's height / 1080, rounded up to an
+// eighth; 1 below 1080p), so they are drawn at about their own size. Made at 1080p sizes and stretched, the letters
+// were soft at 1440p and 4K.
+static float g_font_k = 1;
 static void load_fonts(void) {
     uint32_t icons_generation = glyphs_font_generation();
     ImGuiIO &io = ImGui::GetIO();
@@ -491,8 +495,8 @@ static void load_fonts(void) {
     for (const char *p : paths) {
         if (FILE *f = fopen(p, "rb")) fclose(f);  // a missing file is an assertion in ImGui, not a NULL return
         else continue;
-        if (!g_font) g_font = add(p, 34, cfg);
-        if (g_font && !g_font_big) { ImFontConfig b = cfg; b.FontNo = 0; g_font_big = add(p, 56, b); }
+        if (!g_font) g_font = add(p, 34 * g_font_k, cfg);
+        if (g_font && !g_font_big) { ImFontConfig b = cfg; b.FontNo = 0; g_font_big = add(p, 56 * g_font_k, b); }
     }
     const char *mono_paths[] = {"/System/Library/Fonts/Menlo.ttc", "C:/Windows/Fonts/consola.ttf",
                                 "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
@@ -500,7 +504,7 @@ static void load_fonts(void) {
     for (const char *p : mono_paths) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
-        g_font_mono = add(p, 28, cfg);
+        g_font_mono = add(p, 28 * g_font_k, cfg);
         if (g_font_mono) break;
     }
     // the menu window itself: Fira Sans, as on the start screen (shipped, OFL) - Medium for the rows, SemiBold for the
@@ -510,8 +514,8 @@ static void load_fonts(void) {
     if (test) strlcpy(med, test, sizeof med), strlcpy(semi, test, sizeof semi);
     if (test || (rt_resource("FiraSans-Medium.ttf", "third_party/fonts/FiraSans/FiraSans-Medium.ttf", med, sizeof med) &&
                  rt_resource("FiraSans-SemiBold.ttf", "third_party/fonts/FiraSans/FiraSans-SemiBold.ttf", semi, sizeof semi))) {
-        g_menu_font = add(med, 29, cfg);
-        g_menu_font_big = add(semi, 53.5f, cfg);
+        g_menu_font = add(med, 29 * g_font_k, cfg);
+        g_menu_font_big = add(semi, 53.5f * g_font_k, cfg);
     }
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
@@ -2250,10 +2254,13 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     io.DeltaTime = last > 0 && now > last ? (float)(now - last) : 1.0f / 60;
     last = now;
     drain_events(io);
-    // fonts are built at 34/56 px for a ~1080 px tall output; scale to the window
+    // the fonts' sizes are for a ~1080 px tall output (34/56 px); scale to the window. Above 1080p they are made again
+    // that much larger (g_font_k), so they are not stretched.
     float scale = (float)(th / 1080.0);
     if (scale < 0.45f) scale = 0.45f;
-    io.FontGlobalScale = scale;
+    float font_k = fmaxf(1, ceilf(scale * 8 - 0.01f) / 8);
+    if (font_k != g_font_k) g_font_k = font_k, g_fonts_lang = -1;  // (fonts_follow_language makes them again)
+    io.FontGlobalScale = scale / g_font_k;
 
 #ifdef __APPLE__
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];

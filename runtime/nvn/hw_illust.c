@@ -5,7 +5,7 @@
 // (576x100), R8G8 textures (grey, alpha) the layout tints. They are recognised on upload by size and contents, like the
 // button glyphs (runtime/nvn/glyphs.c), and redrawn here for the device in use (the Steam Deck, an Xbox controller, a
 // DualSense: glyphs_console): flat shapes in the original's greys (body 193 with a 3-texel outline of 135, bezel 103,
-// screen 5, controls 13 / 29 / 55), so the page keeps its look; the page's lines are moved to that device's buttons
+// screen 5, controls 13 / 29 / 55; the DualSense two-tone, its buttons in a darker middle), so the page keeps its look; the page's lines are moved to that device's buttons
 // (hw_illust_layout). The tips (PaMessageTipsDrcImageNN_00) show close-ups of the Switch (Nt_GamePadIllustSnn_00..03):
 // they become the same parts of the device's drawing, enlarged. Labels are strokes, not a font. Nothing of Nintendo's, Valve's, Microsoft's or Sony's is shipped:
 // the original is only measured, never copied, and the devices are drawn from their buttons' positions.
@@ -141,6 +141,8 @@ static void label(Paint *p, const char *s, float cx, float cy, float h, uint8_t 
 
 // The palette of the originals
 enum { OUTLINE = 135, BODY = 193, BEZEL = 103, SCREEN = 5, DARK = 13, BUTTON = 29, CAP = 55, PAD = 172, MARK = 150, GRIP = 158 };
+// The DualSense's own: its dark middle, its keys on that, their symbols, the light bars
+enum { CORE = 62, KEY = 98, SYMBOL = 222, LIGHT = 236 };
 
 // The body: its pieces as one shape, their joins rounded `k` texels (a controller's grips flow into it), less `cut`
 // (the arch between a controller's grips; NULL: none), its edges rounded too; the outline colour, then the body 3 in,
@@ -260,9 +262,8 @@ static void deck_top_drawn(Paint *p) {
 // ---- controllers: a body with two grips, as the original's console is drawn (same greys and outline), about as tall
 // as the texture so the Controls page shows it large. Positions measured off front photos of each one (x, y in texels).
 
-// PlayStation's face symbols, cut in grey on a dark button
-static void ps_symbol(Paint *p, float x, float y, int which, uint8_t l) {
-    float r = 5.2f, t = 0.9f;
+// PlayStation's face symbols (r: their size, t: half their strokes' width), in grey on a button
+static void ps_symbol(Paint *p, float x, float y, int which, float r, float t, uint8_t l) {
     switch (which) {
     case 0:  // triangle
         paint(p, seg(x, y - r, x - r * 0.9f, y + r * 0.6f, t), l), paint(p, seg(x - r * 0.9f, y + r * 0.6f, x + r * 0.9f, y + r * 0.6f, t), l);
@@ -281,6 +282,67 @@ static void pad_stick(Paint *p, float x, float y, float r) {
     paint(p, circle(x, y, r), DARK);
     paint(p, circle(x, y, r * 0.8f), CAP);
     paint_ring(p, circle(x, y, r * 0.55f), 1.4f, BUTTON);
+}
+
+// A convex polygon: its n corners in order (either way round), grown by r (its corners rounded r)
+typedef struct { int n; float v[6][2], r; } Poly;
+static float sd_poly(const Poly *q, float x, float y) {
+    float area2 = 0, in = -1e9f, out = 1e9f;
+    for (int i = 0; i < q->n; i++) {
+        const float *a = q->v[i], *b = q->v[(i + 1) % q->n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    float s = area2 > 0 ? 1 : -1;  // (the edges' outward side)
+    for (int i = 0; i < q->n; i++) {
+        const float *a = q->v[i], *b = q->v[(i + 1) % q->n];
+        float ex = b[0] - a[0], ey = b[1] - a[1], len2 = maxf(ex * ex + ey * ey, 1e-6f), len = sqrtf(len2);
+        in = maxf(in, s * (ey * (x - a[0]) - ex * (y - a[1])) / len);
+        float h = clampf(((x - a[0]) * ex + (y - a[1]) * ey) / len2, 0, 1);
+        out = minf(out, hypotf(x - a[0] - ex * h, y - a[1] - ey * h));
+    }
+    return (in <= 0 ? in : out) - q->r;
+}
+static void paint_poly(Paint *p, const Poly *q, uint8_t l) {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < q->n; i++)
+        x0 = minf(x0, q->v[i][0]), x1 = maxf(x1, q->v[i][0]), y0 = minf(y0, q->v[i][1]), y1 = maxf(y1, q->v[i][1]);
+    int X0 = (int)maxf(floorf(x0 - q->r - 2), 0), X1 = (int)minf(ceilf(x1 + q->r + 2), (float)p->w);
+    int Y0 = (int)maxf(floorf(y0 - q->r - 2), 0), Y1 = (int)minf(ceilf(y1 + q->r + 2), (float)p->h);
+    for (int y = Y0; y < Y1; y++)
+        for (int x = X0; x < X1; x++) {
+            float c = clampf(0.5f - sd_poly(q, x + 0.5f, y + 0.5f), 0, 1);
+            if (c <= 0) continue;
+            uint8_t *t = p->lin + (uint64_t)y * p->row + x * 2;
+            float a0 = t[1] / 255.0f, a = c + a0 * (1 - c);
+            t[0] = (uint8_t)lroundf((l * c + t[0] * a0 * (1 - c)) / maxf(a, 1e-6f));
+            t[1] = (uint8_t)lroundf(a * 255);
+        }
+}
+
+static float smin(float a, float b, float k) {  // (polynomial smooth minimum: a join rounded k)
+    float hh = clampf(0.5f + 0.5f * (b - a) / k, 0, 1);
+    return b * (1 - hh) + a * hh - k * hh * (1 - hh);
+}
+
+// A two-tone body (the DualSense's): its pieces as one shape (joins rounded k) less `cut` (NULL: none; the edge
+// rounded), with the outline 3 texels wide, the white shell inside it, and the dark middle where it is inside the
+// `core` pieces (their joins rounded kc)
+static void body_core(Paint *p, const Shape *parts, int n, float k, const Shape *cut, const Shape *core, int nc, float kc) {
+    for (uint32_t y = 0; y < p->h; y++)
+        for (uint32_t x = 0; x < p->w; x++) {
+            float d = 1e9f, dc = 1e9f, px = x + 0.5f, py = y + 0.5f;
+            for (int i = 0; i < n; i++) d = smin(sd(&parts[i], px, py), d, k);
+            if (cut) d = -smin(sd(cut, px, py), -d, 10);  // (a smooth maximum with the cut's outside)
+            float c = clampf(0.5f - d, 0, 1);
+            if (c <= 0) continue;
+            for (int i = 0; i < nc; i++) dc = smin(sd(&core[i], px, py), dc, kc);
+            float g = clampf(0.5f - dc, 0, 1), in = clampf(0.5f - (d + 3), 0, 1);
+            float l = OUTLINE * (1 - in) + (BODY * (1 - g) + CORE * g) * in;
+            uint8_t *t = p->lin + (uint64_t)y * p->row + x * 2;
+            float a0 = t[1] / 255.0f, a = c + a0 * (1 - c);
+            t[0] = (uint8_t)lroundf((l * c + t[0] * a0 * (1 - c)) / maxf(a, 1e-6f));
+            t[1] = (uint8_t)lroundf(a * 255);
+        }
 }
 
 // Xbox Series: the left stick above the d-pad on the left, the face buttons above the right stick; the Xbox button
@@ -325,33 +387,60 @@ static void xbox_front(Paint *p) {
     xbox_drawn(p);
 }
 
-// DualSense (PS5): the d-pad's four buttons and the face buttons high on the outside, the sticks low and inboard; the
-// touchpad across the top, Create and Options beside it, the PS and mute buttons between the sticks
+// DualSense (PS5), from the front, as the Controls page's lines and the tips' marks place its buttons (texels): the
+// d-pad at 158.5, 84 and the face buttons at 418.5, 84 (31 from their middle), Create and Options at 190.75 / 385.75,
+// 25 beside the touchpad, the sticks low and inboard (227 / 350, 158; the lines' dots end 6 left of their middles).
+// That is the controller's own proportions at 2.8 texels a millimetre, so the body is drawn to them: the white shell
+// (its wings down the grips), the dark middle the buttons sit in, the white touchpad on top between its light bars,
+// the speaker, PS and mute buttons between the sticks. No logo: the PS button is plain.
+#define PS5_CX 288.5f
+// One of the d-pad's keys, an arrow pointing in (dir: 0 up, 1 right, 2 down, 3 left), grown by r
+static void ps5_key(Paint *p, float x, float y, int dir, float r, uint8_t l) {
+    static const float up[5][2] = {{-6.5f, -29}, {6.5f, -29}, {6.5f, -15}, {0, -9.5f}, {-6.5f, -15}};
+    Poly q = {5, {{0}}, r};
+    for (int i = 0; i < 5; i++) {
+        float u = up[i][0], v = up[i][1];
+        q.v[i][0] = x + (dir == 0 ? u : dir == 1 ? -v : dir == 2 ? -u : v);
+        q.v[i][1] = y + (dir == 0 ? v : dir == 1 ? u : dir == 2 ? -v : -u);
+    }
+    paint_poly(p, &q, l);
+}
+static void ps5_stick(Paint *p, float x, float y) {
+    paint(p, circle(x, y, 25.5f), DARK);               // the well
+    paint(p, circle(x, y, 20.5f), 44);                 // the cap
+    paint(p, circle(x, y, 15.5f), 30);                 // its hollow
+    paint_ring(p, circle(x, y, 20.5f), 1.2f, 76);      // its rim, catching the light
+}
 static void ps5_drawn(Paint *p) {
+    const float cx = PS5_CX;
     const Shape parts[] = {
-        box(288, 93, 170, 84, 60),
-        seg(180, 150, 172, 240, 40), seg(396, 150, 404, 240, 40),  // the grips
+        box(cx, 122, 200, 118, 62),
+        seg(118, 118, 140, 234, 45), seg(2 * cx - 118, 118, 2 * cx - 140, 234, 45),  // the grips
     };
-    body_k(p, parts, 3, 28);
-    paint(p, box(289, 51, 70, 33, 9), OUTLINE), paint(p, box(289, 51, 68, 31, 8), PAD);  // the touchpad
-    paint(p, seg(213, 30, 213, 48, 1.2f), BEZEL), paint(p, seg(365, 30, 365, 48, 1.2f), BEZEL);  // its light bars
-    for (int i = 0; i < 4; i++) {  // the d-pad's buttons, each an arrow's key
-        float dx = i == 2 ? -18 : i == 3 ? 18 : 0, dy = i == 0 ? -18 : i == 1 ? 18 : 0;
-        bool across = i >= 2;
-        paint(p, box(180 + dx, 66 + dy, across ? 9 : 7.5f, across ? 7.5f : 9, 2.5f), BUTTON);
-    }
-    pad_stick(p, 238, 112, 22);
-    pad_stick(p, 340, 112, 22);
-    static const float face[4][2] = {{399, 44}, {375, 68}, {423, 68}, {399, 92}};  // triangle, square, circle, cross
+    const Shape arch = ellipse(cx, 279, 112, 80);  // the bottom edge between the grips, an arch
+    const Shape core[] = {
+        box(cx, 130, 120, 100, 40),                // between the sticks, down to the bottom edge
+        box(cx, 36, 108, 34, 8),                   // behind the touchpad (Create and Options beside it)
+        circle(158.5f, 84, 49), circle(418.5f, 84, 53),  // round the d-pad and the face buttons
+    };
+    body_core(p, parts, 3, 30, &arch, core, 4, 24);
+    paint(p, box(cx, 38, 84, 35, 11), OUTLINE), paint(p, box(cx, 38, 82.5f, 33.5f, 10), PAD);  // the touchpad
+    paint(p, seg(cx - 87, 10, cx - 88.5f, 62, 1.5f), LIGHT), paint(p, seg(cx + 87, 10, cx + 88.5f, 62, 1.5f), LIGHT);
+    paint(p, seg(189.5f, 18.5f, 192, 31.5f, 3.1f), DARK), paint(p, seg(387, 18.5f, 384.5f, 31.5f, 3.1f), DARK);
+    for (int r = 0; r < 3; r++)  // the speaker
+        for (int c = 0; c < 9 - (r & 1); c++) paint(p, circle(cx - 18 + c * 4.5f + (r & 1) * 2.25f, 86 + r * 4.5f, 1.15f), DARK);
+    for (int i = 0; i < 4; i++) ps5_key(p, 158.5f, 84, i, 3.5f, DARK);  // the d-pad
+    for (int i = 0; i < 4; i++) ps5_key(p, 158.5f, 84, i, 2, KEY);
+    static const float face[4][2] = {{0, -31}, {-31, 0}, {31, 0}, {0, 31}};  // triangle, square, circle, cross
     for (int i = 0; i < 4; i++) {
-        paint(p, circle(face[i][0], face[i][1], 11), CAP), paint(p, circle(face[i][0], face[i][1], 9.5f), BUTTON);
-        ps_symbol(p, face[i][0], face[i][1], i, MARK);
+        float x = 418.5f + face[i][0], y = 84 + face[i][1];
+        paint(p, circle(x, y, 13), DARK), paint(p, circle(x, y, 11.3f), KEY);
+        ps_symbol(p, x, y + (i == 0 ? 0.8f : 0), i, 6.4f, 1.05f, SYMBOL);
     }
-    pill(p, 208, 22, 3, 7), pill(p, 370, 22, 3, 7);                                        // Create, Options
-    for (int r = 0; r < 2; r++)                                                             // the speaker
-        for (int c = 0; c < 5; c++) paint(p, circle(281 + c * 4, 94 + r * 4, 1.1f), BEZEL);
-    paint(p, circle(289, 117, 6), BUTTON);                                                  // PS
-    pill(p, 289, 137, 9, 2.5f);                                                             // mute
+    ps5_stick(p, 227, 158);
+    ps5_stick(p, 2 * cx - 227, 158);
+    paint(p, circle(cx, 142, 10), DARK), paint(p, circle(cx, 142, 8.3f), KEY);  // PS
+    paint(p, box(cx, 165, 11, 3.6f, 3.6f), DARK), paint(p, seg(cx - 6.5f, 165, cx + 6.5f, 165, 0.8f), MARK);  // mute
 }
 
 static void ps5_front(Paint *p) {
@@ -373,8 +462,29 @@ static void pad_top(Paint *p, float lx, float rx, const char *b, const char *t, 
 static void xbox_top(Paint *p) {
     pad_top(p, 170, 406, "LB", "LT", "RB", "RT");
 }
+// The DualSense from the top, its face away (up) and the player's side down, as the Controls page's lines reach it:
+// the shell's top edge, L1 / R1 on it (their dots at y 49), L2 / R2 behind them, below (dots at y 82)
 static void ps5_top(Paint *p) {
-    pad_top(p, 207, 369, "L1", "L2", "R1", "R2");
+    const float cx = PS5_CX;
+    for (int s = -1; s <= 1; s += 2) {  // the triggers, from under the shell
+        float x = cx + s * 81;
+        Poly q = {4, {{x - 26, 58}, {x + 26, 58}, {x + 21, 89}, {x - 21, 89}}, 7.5f};
+        paint_poly(p, &q, DARK);
+        q.r = 6;
+        paint_poly(p, &q, CORE);
+    }
+    const Shape parts[] = {box(cx, 30, 142, 24, 20)};
+    const Shape core[] = {box(cx, 52, 70, 12, 6)};
+    body_core(p, parts, 1, 1, NULL, core, 1, 1);
+    paint(p, box(cx, 10, 84, 3.5f, 3), PAD);                    // the touchpad's edge, in front
+    paint(p, box(cx, 49, 7.5f, 2.8f, 2.8f), DARK);              // the USB-C port
+    for (int s = -1; s <= 1; s += 2) {  // the bumpers
+        float x = cx + s * 81;
+        paint(p, box(x, 49, 36, 8.5f, 7.5f), DARK), paint(p, box(x, 49, 34.5f, 7, 6.5f), 44);
+    }
+    // (the labels inboard, clear of the lines: they come down the middles to L2 / R2, their dots beside L1 / R1)
+    label(p, "L1", cx - 66, 49, 8, SYMBOL), label(p, "R1", cx + 66, 49, 8, SYMBOL);
+    label(p, "L2", cx - 66, 72, 10, SYMBOL), label(p, "R2", cx + 66, 72, 10, SYMBOL);
 }
 
 // ---- the Controls page's lines (PaAllControllerTipsNN_00.bflyt), moved to the device's buttons
@@ -901,36 +1011,36 @@ static const PaneEdit k_marks_ps5[] = {
     {"P_Point_13", {0.5f, -54.5f}, {-18.12f, -13.39f}, {16, 16}, 0, {0.66f, 0.66f}},
     {"P_Point_14", {-13.5f, -41}, {-33.63f, 1.57f}, {16, 16}, 0, {0.66f, 0.66f}},
     {"P_Point_15", {14.5f, -41}, {-2.6f, 1.57f}, {16, 16}, 0, {0.66f, 0.66f}},
-    {"N_Center_02", {0, 9.5f}, {19.01f, -32.55f}, {30, 40}, 90, {1.16f, 1.16f}},
-    {"P_Color_07", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"N_Center_03", {0, 9.5f}, {19.01f, -32.55f}, {30, 40}, -90, {1.16f, 1.16f}},
-    {"P_Color_04", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"N_Center_04", {0, 9.5f}, {19.01f, -32.55f}, {30, 40}, 180, {1.16f, 1.16f}},
-    {"P_Color_06", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"N_Center_05", {0, 9.5f}, {19.01f, -32.55f}, {30, 40}, 0, {1.16f, 1.16f}},
-    {"P_Color_05", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"N_Center_06", {0, 9.5f}, {19.01f, -32.55f}, {30, 40}, 90, {1.16f, 1.16f}},
-    {"P_Color_24", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"N_Center_01", {0, 9.5f}, {19.01f, -32.55f}, {30, 40}, 0, {1.16f, 1.16f}},
-    {"P_Color_22", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"P_Point_06", {0, 9.5f}, {19.01f, -32.55f}, {24, 24}, 0, {0.69f, 0.69f}},
-    {"N_ArrowPos_01", {0, 24}, {19.01f, -15.77f}, {79, 63}, 0, {1.16f, 1.16f}},
-    {"N_Center_11", {-1, -41}, {-19.9f, -32.84f}, {30, 40}, 90, {1.13f, 1.13f}},
-    {"P_Color_09", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
-    {"P_Color_19", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
-    {"N_Center_10", {-1, -41}, {-19.9f, -32.84f}, {30, 40}, 90, {1.13f, 1.13f}},
-    {"N_Center_09", {-1, -41}, {-19.9f, -32.84f}, {30, 40}, 0, {1.13f, 1.13f}},
-    {"P_Color_17", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
-    {"N_Center_08", {-1, -41}, {-19.9f, -32.84f}, {30, 40}, 0, {1.13f, 1.13f}},
-    {"P_Color_14", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
-    {"N_Center_07", {-1, -41}, {-19.9f, -32.84f}, {30, 40}, 90, {1.13f, 1.13f}},
-    {"P_Color_08", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
-    {"N_Center_00", {-1, -41}, {-19.9f, -32.84f}, {30, 40}, 0, {1.13f, 1.13f}},
-    {"P_Color_18", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
-    {"P_Point_07", {-1, -41}, {-19.9f, -32.84f}, {24, 24}, 0, {0.68f, 0.68f}},
-    {"N_ArrowPos_00", {-1, -26.5f}, {-19.9f, -16.38f}, {79, 63}, 0, {1.13f, 1.13f}},
-    {"P_Color_16", {0, 9.5f}, {19.01f, -32.55f}, {84, 84}, 0, {0.93f, 0.93f}},
-    {"P_Color_10", {-1, -41}, {-19.9f, -32.84f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"N_Center_02", {0, 9.5f}, {-21.5f, -41.2f}, {30, 40}, 90, {1.16f, 1.16f}},
+    {"P_Color_07", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"N_Center_03", {0, 9.5f}, {-21.5f, -41.2f}, {30, 40}, -90, {1.16f, 1.16f}},
+    {"P_Color_04", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"N_Center_04", {0, 9.5f}, {-21.5f, -41.2f}, {30, 40}, 180, {1.16f, 1.16f}},
+    {"P_Color_06", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"N_Center_05", {0, 9.5f}, {-21.5f, -41.2f}, {30, 40}, 0, {1.16f, 1.16f}},
+    {"P_Color_05", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"N_Center_06", {0, 9.5f}, {-21.5f, -41.2f}, {30, 40}, 90, {1.16f, 1.16f}},
+    {"P_Color_24", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"N_Center_01", {0, 9.5f}, {-21.5f, -41.2f}, {30, 40}, 0, {1.16f, 1.16f}},
+    {"P_Color_22", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"P_Point_06", {0, 9.5f}, {-21.5f, -41.2f}, {24, 24}, 0, {0.69f, 0.69f}},
+    {"N_ArrowPos_01", {0, 24}, {-21.5f, -24.4f}, {79, 63}, 0, {1.16f, 1.16f}},
+    {"N_Center_11", {-1, -41}, {20.9f, -40.6f}, {30, 40}, 90, {1.13f, 1.13f}},
+    {"P_Color_09", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"P_Color_19", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"N_Center_10", {-1, -41}, {20.9f, -40.6f}, {30, 40}, 90, {1.13f, 1.13f}},
+    {"N_Center_09", {-1, -41}, {20.9f, -40.6f}, {30, 40}, 0, {1.13f, 1.13f}},
+    {"P_Color_17", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"N_Center_08", {-1, -41}, {20.9f, -40.6f}, {30, 40}, 0, {1.13f, 1.13f}},
+    {"P_Color_14", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"N_Center_07", {-1, -41}, {20.9f, -40.6f}, {30, 40}, 90, {1.13f, 1.13f}},
+    {"P_Color_08", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"N_Center_00", {-1, -41}, {20.9f, -40.6f}, {30, 40}, 0, {1.13f, 1.13f}},
+    {"P_Color_18", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
+    {"P_Point_07", {-1, -41}, {20.9f, -40.6f}, {24, 24}, 0, {0.68f, 0.68f}},
+    {"N_ArrowPos_00", {-1, -26.5f}, {20.9f, -24.1f}, {79, 63}, 0, {1.13f, 1.13f}},
+    {"P_Color_16", {0, 9.5f}, {-21.5f, -41.2f}, {84, 84}, 0, {0.93f, 0.93f}},
+    {"P_Color_10", {-1, -41}, {20.9f, -40.6f}, {84, 84}, 0, {0.91f, 0.91f}},
 };
 static const struct { const PaneEdit *e; size_t n; } k_marks[HW_DEVICE_COUNT] = {
     {k_marks_deck, sizeof k_marks_deck / sizeof *k_marks_deck},
@@ -1001,7 +1111,7 @@ typedef struct { int view; float cx, cy, side; } TipCrop;
 static const TipCrop k_tips_crop[HW_DEVICE_COUNT][4] = {
     {{1, 78, 55, 84}, {1, 498, 55, 84}, {0, 505, 56, 165}, {0, 71, 56, 168}},        // Steam Deck (its illustration)
     {{1, 220, 56, 84}, {1, 356, 56, 84}, {0, 367, 89, 235}, {0, 210, 88, 247}},      // Xbox (its illustration)
-    {{1, 215, 60, 84}, {1, 361, 60, 84}, {0, 388, 85, 259}, {0, 188, 86, 254}},      // DualSense (its illustration)
+    {{1, 217, 58, 98}, {1, 360.4f, 58, 98}, {0, 387.7f, 85.75f, 263}, {0, 190.3f, 86.75f, 263}},  // DualSense (its illustration)
 };
 
 static void (*const k_draw[HW_DEVICE_COUNT][2])(Paint *) = {

@@ -13,8 +13,11 @@
 //   3. The ramp across the edge is narrowed to 0.6 of a source texel. Not further: a ramp of about one new texel looks
 //      sharper in a still picture, but it rounds corners into blobs, and the letters look painted.
 //
-// NormalS_00 only gets step 1: its R8 texels aren't coverage (they gather at 0, 128 and 255) and the game's shader
-// reads them in its own way. Edges drawn into them made its letters fat and notched ("Start", "Cancel").
+// NormalS_00 (the outlined letters of the menus' buttons and lists) isn't one coverage: its R8 texels gather at 0
+// (nothing), 128 (the outline) and 255 (the letter), each step antialiased, and the game's shader colours the outline
+// and the letter from them. Drawing edges into those values as one coverage made its letters fat and notched ("Start",
+// "Cancel"). So the sheet is taken apart into two coverages, the outline's (the letter included: 0..128) and the
+// letter's (128..255); each gets steps 1 to 3, and they are put back together (the letter never outside its outline).
 //
 // An enlarged sheet gets mip levels and a sampler that uses them (textures.c): text is often drawn smaller than it, and
 // then its narrow edges alias into stair steps on every diagonal.
@@ -93,8 +96,7 @@ static void catmull_weights(float t, float w[4]) {
 
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, bool edges, uint8_t *dst) {
-    if (scale < 2 || scale > MAX_SCALE || !w || !h) return false;
+static bool upscale_layer(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, bool edges, uint8_t *dst) {
     uint32_t dw = w * scale;
     float *row = malloc(sizeof(float) * (size_t)dw * h);  // horizontally interpolated, one row per source row
     uint8_t *peak = malloc((size_t)w * h);                // the highest coverage around each source texel
@@ -154,4 +156,23 @@ bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, bo
     free(row);
     free(peak);
     return true;
+}
+
+bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, int mode, uint8_t *dst) {
+    if (scale < 2 || scale > MAX_SCALE || !w || !h) return false;
+    if (mode != TEXT_UP_OUTLINED) return upscale_layer(src, w, h, scale, mode == TEXT_UP_EDGES, dst);
+    size_t n = (size_t)w * h, dn = n * scale * scale;
+    uint8_t *layer = malloc(n), *letter = malloc(dn);
+    if (!layer || !letter) { free(layer); free(letter); return false; }
+    for (size_t i = 0; i < n; i++) layer[i] = src[i] >= 128 ? 255 : (uint8_t)((src[i] * 255 + 64) / 128);  // the outline's
+    bool ok = upscale_layer(layer, w, h, scale, true, dst);
+    for (size_t i = 0; i < n; i++) layer[i] = src[i] <= 128 ? 0 : (uint8_t)(((src[i] - 128) * 255 + 63) / 127);  // the letter's
+    ok = ok && upscale_layer(layer, w, h, scale, true, letter);
+    for (size_t i = 0; ok && i < dn; i++) {
+        uint32_t o = dst[i], l = letter[i] < o ? letter[i] : o;
+        dst[i] = (uint8_t)((o * 128 + l * 127 + 127) / 255);
+    }
+    free(layer);
+    free(letter);
+    return ok;
 }

@@ -15,6 +15,11 @@ void menu_tex_add(const uint8_t *texels, size_t bytes);
 int menu_tex_count(void);
 bool menu_tex_known(const uint8_t *texels, size_t bytes);
 
-// src: w x h texels, tightly packed. dst: room for (w * scale) x (h * scale) texels. scale: 2 to 4.
-// edges: they are coverage, whose edges can be drawn again; without it they are only interpolated.
-bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, bool edges, uint8_t *dst);
+// What a sheet's texels are, so how they are enlarged
+enum {
+    TEXT_UP_SMOOTH,    // shapes and glows: only interpolated
+    TEXT_UP_EDGES,     // a coverage: its edges are drawn again
+    TEXT_UP_OUTLINED,  // letters over their outlines (NormalS_00: 0 nothing, 128 the outline, 255 the letter): both edges
+};
+// src: w x h texels, tightly packed. dst: room for (w * scale) x (h * scale) texels. scale: 2 to 4. mode: TEXT_UP_*.
+bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, int mode, uint8_t *dst);

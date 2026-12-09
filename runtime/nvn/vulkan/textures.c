@@ -1507,8 +1507,10 @@ static void upload_text_sheet(VkCommandBuffer cb, NvnTexture *t, TexBackend *b, 
     uint64_t t0 = SDL_GetTicksNS();
     if (bc4) bc4_channel(blocks, l->wb, l->hb, stride, 0, plain);
     else memcpy(plain, blocks, (uint64_t)pw * ph);
-    // (the menus' textures are shapes and glows, not a letter's coverage: interpolated only, no edges redrawn)
-    if (!text_upscale(plain, pw, ph, s, bc4 && !b->menu_tex, big)) memset(big, 0, (uint64_t)dw * dh);
+    // (the menus' textures are shapes and glows, not a letter's coverage: interpolated only, no edges redrawn; the R8
+    // font sheet is NormalS_00, letters over their outlines)
+    int mode = b->menu_tex ? TEXT_UP_SMOOTH : bc4 ? TEXT_UP_EDGES : TEXT_UP_OUTLINED;
+    if (!text_upscale(plain, pw, ph, s, mode, big)) memset(big, 0, (uint64_t)dw * dh);
     uint64_t at = 0;
     for (uint32_t lv = 0; lv < nlevels; lv++) {
         uint32_t w = dw >> lv, h = dh >> lv;

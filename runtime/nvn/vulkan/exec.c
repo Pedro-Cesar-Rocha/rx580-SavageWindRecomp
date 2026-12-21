@@ -9178,12 +9178,14 @@ bool vk_pso_wait(int ms, float *done) {
 // reads the address of is one it can't reach - BOTW leaves an emitter's buffer bound in a slot the others don't use)
 // meets what they may have written (a storing shader's storage buffers, as gw_note takes them), or what it may write
 // meets what they can reach. A storing shader without storage buffers, or with images, waits as before.
-// SAVAGEWIND_VK_DISPATCH_OVERLAP=0: a barrier between every two.
+// SAVAGEWIND_VK_DISPATCH_OVERLAP=1: on (off by default since the 0.7.2 merge, below).
 static bool dispatch_overlap_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("SAVAGEWIND_VK_DISPATCH_OVERLAP");
-        on = (!e || atoi(e)) && !maxwell_gmem_mirror;  // (the mirror's copies go between dispatches)
+        // (0.7.2 merge: off unless asked. With upstream's opt disp_free beside it the game's threads still crashed in
+        // play, jumping into the game's memory the GPU wrote over; disp_free alone leaves out most of the same barriers)
+        on = e && atoi(e) && !maxwell_gmem_mirror;  // (the mirror's copies go between dispatches)
     }
     return on;
 }

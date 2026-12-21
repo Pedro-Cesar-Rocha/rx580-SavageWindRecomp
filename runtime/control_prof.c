@@ -16,11 +16,16 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#include <malloc.h>
 #define PSAPI_VERSION 2
 #include <psapi.h>
 #else
 #include <sys/resource.h>
 #include <time.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #endif
 
 // sampler.c (the legacy `sample` command): status is a static string; start returns NULL on success, an error otherwise.
@@ -61,7 +66,7 @@ static uint64_t os_page_faults(uint64_t *major) {
 typedef struct { uint64_t end, ns, d[FT_COLS]; } FtRow;
 static FtRow *ft_rows;
 static unsigned ft_n, ft_cap;
-static bool ft_on;
+_Atomic bool g_frametrace_on;
 static uint64_t ft_last[FT_COLS];
 static pthread_t ft_th;  // (the main thread; render and recorder: ft_named)
 static int ft_named[3];
@@ -98,7 +103,8 @@ static void ft_frame(uint64_t now, uint64_t ns) {
 void control_prof_frame(uint64_t frame) {
     uint64_t now = plat_now_ns();
     if (hooked && frame == last_frame) return;
-    if (ft_on && hooked && frame > last_frame && now > last_ns) ft_frame(now, now - last_ns);
+    if (atomic_load_explicit(&g_frametrace_on, memory_order_relaxed) && hooked && frame > last_frame && now > last_ns)
+        ft_frame(now, now - last_ns);
     if (hooked && frame > last_frame && now > last_ns) {
         frames[head].end = now;
         frames[head].ns = now - last_ns;
@@ -204,6 +210,13 @@ static double thread_cpu_ms(pthread_t th, double tsc_per_ms) {
     HANDLE h = (HANDLE)pthread_gethandle(th);
     if (!h || !QueryThreadCycleTime(h, &cycles)) return -1;
     return (double)cycles / tsc_per_ms;
+#elif defined(__APPLE__)  // (no pthread_getcpuclockid: the Mach thread's user + system time)
+    (void)tsc_per_ms;
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(th), THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    return (info.user_time.seconds + info.system_time.seconds) * 1e3 +
+           (info.user_time.microseconds + info.system_time.microseconds) / 1e3;
 #else
     (void)tsc_per_ms;
     clockid_t id;
@@ -267,6 +280,26 @@ static void cmd_gpuprof(int argc, char **argv, ControlReply *r) {
     control_field_str(r, "status", "requested: GPU time per pass of the next frame, as [gpuprof] lines in the log");
     control_field_int(r, "presents", (int64_t)renderer_present_count());
 }
+// dumpframe: the F9 frame dump (every pass of the next frame as build/pass_<frame>_NNN.png), asked for from a script
+static void cmd_dumpframe(int argc, char **argv, ControlReply *r) {
+    (void)argv;
+    if (argc != 1) { control_fail(r, "Usage: dumpframe"); return; }
+    extern volatile int g_debug_frame_request;
+    extern uint64_t renderer_present_count(void);
+    g_debug_frame_request = 1;
+    control_field_str(r, "status", "requested: every pass of the next frame as build/pass_<frame>_NNN.png");
+    control_field_int(r, "presents", (int64_t)renderer_present_count());
+}
+// skipfs <hash>[,<hash>...] | off: the fragment shaders the renderer skips (as SAVAGEWIND_SKIP_FSHASH), from the next
+// command list on; for telling which draws make an effect without a restart
+char g_skip_fs_live[256];
+volatile int g_skip_fs_gen;
+static void cmd_skipfs(int argc, char **argv, ControlReply *r) {
+    if (argc != 2 || strlen(argv[1]) >= sizeof g_skip_fs_live) { control_fail(r, "Usage: skipfs <hash>[,<hash>...] | off"); return; }
+    snprintf(g_skip_fs_live, sizeof g_skip_fs_live, "%s", strcmp(argv[1], "off") ? argv[1] : "");
+    g_skip_fs_gen++;
+    control_field_str(r, "skipping", g_skip_fs_live);
+}
 // prof [start | stop | toggle | status | report]: the on-demand profiler (runtime/prof.h; report with tools/swprof.py)
 static void cmd_prof(int argc, char **argv, ControlReply *r) {
     char out[512];
@@ -300,33 +333,34 @@ static void cmd_frametrace(int argc, char **argv, ControlReply *r) {
         if (ns > ns0 + 100000000) ft_tsc_per_ms = (double)(__rdtsc() - tsc0) / ((double)(ns - ns0) / 1e6);
 #endif
         ft_snapshot(ft_last);
-        ft_on = true;
+        atomic_store_explicit(&g_frametrace_on, true, memory_order_relaxed);
         control_field_str(r, "status", "tracing");
         control_field_int(r, "capacity", ft_cap);
         return;
     }
     if (argc == 2 && !strcmp(argv[1], "stop")) {
-        ft_on = false;
+        atomic_store_explicit(&g_frametrace_on, false, memory_order_relaxed);
         control_field_int(r, "frames", ft_n);
         return;
     }
     if (argc == 3 && !strcmp(argv[1], "dump")) {
-        ft_on = false;
+        atomic_store_explicit(&g_frametrace_on, false, memory_order_relaxed);
         FILE *f = fopen(argv[2], "w");
         if (!f) { control_fail(r, "frametrace: cannot write %s: %s", argv[2], strerror(errno)); return; }
         fprintf(f, "end_ms,frame_ms,builds,build_ms,build_waits,build_wait_ms,upload_mb,tex_mb,astc_ms,astc_mb,gpu_wait_ms,"
-                   "file_reads,file_mb,file_ms,valloc_ms,present_ms,faults,hard_faults,main_ms,render_ms,recorder_ms\n");
+                   "file_reads,file_mb,file_ms,valloc_ms,present_ms,faults,hard_faults,main_ms,render_ms,recorder_ms,"
+                   "rec_wait_ms,rec_present_ms\n");
         for (unsigned i = 0; i < ft_n; i++) {
             const FtRow *w = &ft_rows[i];
             const uint64_t *d = w->d;
-            fprintf(f, "%.3f,%.3f,%llu,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%.3f,%.3f,%.3f\n",
+            fprintf(f, "%.3f,%.3f,%llu,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%.3f,%.3f,%.3f,%.3f,%.3f\n",
                     w->end / 1e6,
                     w->ns / 1e6, (unsigned long long)d[PC_BUILDS], d[PC_BUILD_NS] / 1e6, (unsigned long long)d[PC_BUILD_WAITS],
                     d[PC_BUILD_WAIT_NS] / 1e6, d[PC_UPLOAD_BYTES] / 1048576.0, d[PC_TEX_BYTES] / 1048576.0, d[PC_ASTC_NS] / 1e6,
                     d[PC_ASTC_BYTES] / 1048576.0, d[PC_GPU_WAIT_NS] / 1e6, (unsigned long long)d[PC_FILE_READS],
                     d[PC_FILE_BYTES] / 1048576.0, d[PC_FILE_NS] / 1e6, d[PC_VALLOC_NS] / 1e6, d[PC_PRESENT_NS] / 1e6,
                     (unsigned long long)d[PC_COUNT], (unsigned long long)d[PC_COUNT + 1], d[PC_COUNT + 2] / 1e3,
-                    d[PC_COUNT + 3] / 1e3, d[PC_COUNT + 4] / 1e3);
+                    d[PC_COUNT + 3] / 1e3, d[PC_COUNT + 4] / 1e3, d[PC_REC_WAIT_NS] / 1e6, d[PC_REC_PRESENT_NS] / 1e6);
         }
         bool ok = fclose(f) == 0;
         if (!ok) { control_fail(r, "frametrace: writing %s failed", argv[2]); return; }
@@ -338,6 +372,82 @@ static void cmd_frametrace(int argc, char **argv, ControlReply *r) {
         return;
     }
     control_fail(r, "Usage: frametrace start | stop | dump <path>");
+}
+
+// ---- `heaps` (Windows): every heap of the process walked - its committed bytes, its busy blocks and their bytes - with
+// the C runtime's heap (malloc: the runtime's own memory) told apart from the others (the drivers' and the system's),
+// and the C heap's busy bytes by block size. Takes a second or more: the walk visits every block under the heap's lock.
+static void cmd_heaps(int argc, char **argv, ControlReply *r) {
+    (void)argv;
+    if (argc != 1) { control_fail(r, "Usage: heaps"); return; }
+#ifdef _WIN32
+    HANDLE heaps[256];
+    DWORD n = GetProcessHeaps(256, heaps);
+    if (n > 256) n = 256;
+    HANDLE crt = (HANDLE)_get_heap_handle();
+    double crt_busy = 0, other_busy = 0, crt_commit = 0, other_commit = 0;
+    uint64_t cls_bytes[40] = {0}, cls_count[40] = {0};
+    // (what the blocks of 2 KB and more hold, by their first 4 bytes and size class: "#ver" is GLSL, 07230203 SPIR-V)
+    enum { SIG = 1024 };
+    static struct { uint32_t sig, cls; uint64_t bytes, count; } sigs[SIG];
+    memset(sigs, 0, sizeof sigs);
+    for (DWORD i = 0; i < n; i++) {
+        PROCESS_HEAP_ENTRY e = {0};
+        uint64_t busy = 0, blocks = 0, commit = 0;
+        if (!HeapLock(heaps[i])) continue;
+        while (HeapWalk(heaps[i], &e)) {
+            if (e.wFlags & PROCESS_HEAP_REGION) commit += e.Region.dwCommittedSize;
+            if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+                busy += e.cbData, blocks++;
+                if (heaps[i] == crt) {
+                    int c = 0;
+                    while (c < 39 && (1ull << c) < e.cbData) c++;
+                    cls_bytes[c] += e.cbData, cls_count[c]++;
+                    if (e.cbData >= 2048) {
+                        uint32_t sig;
+                        memcpy(&sig, e.lpData, 4);
+                        uint32_t slot = (sig * 2654435761u + (uint32_t)c * 97u) % SIG, probes = 0;
+                        while (sigs[slot].count && (sigs[slot].sig != sig || sigs[slot].cls != (uint32_t)c) && probes++ < SIG) slot = (slot + 1) % SIG;
+                        if (!sigs[slot].count || (sigs[slot].sig == sig && sigs[slot].cls == (uint32_t)c))
+                            sigs[slot].sig = sig, sigs[slot].cls = (uint32_t)c, sigs[slot].bytes += e.cbData, sigs[slot].count++;
+                    }
+                }
+                if (e.cbData >= (1u << 20) && !(e.wFlags & PROCESS_HEAP_REGION)) commit += 0;  // (large blocks: counted as busy)
+            }
+        }
+        HeapUnlock(heaps[i]);
+        char key[48];
+        snprintf(key, sizeof key, "heap.%lu.busy_mb", (unsigned long)i); control_field_num(r, key, busy / 1048576.0);
+        snprintf(key, sizeof key, "heap.%lu.blocks", (unsigned long)i); control_field_num(r, key, (double)blocks);
+        snprintf(key, sizeof key, "heap.%lu.commit_mb", (unsigned long)i); control_field_num(r, key, commit / 1048576.0);
+        snprintf(key, sizeof key, "heap.%lu.crt", (unsigned long)i); control_field_bool(r, key, heaps[i] == crt);
+        if (heaps[i] == crt) crt_busy += busy, crt_commit += commit; else other_busy += busy, other_commit += commit;
+    }
+    control_field_num(r, "crt_busy_mb", crt_busy / 1048576.0);
+    control_field_num(r, "crt_commit_mb", crt_commit / 1048576.0);
+    control_field_num(r, "other_busy_mb", other_busy / 1048576.0);
+    control_field_num(r, "other_commit_mb", other_commit / 1048576.0);
+    for (int c = 0; c < 40; c++)
+        if (cls_count[c]) {
+            char key[48];
+            snprintf(key, sizeof key, "crt.le_%llu.mb", 1ull << c); control_field_num(r, key, cls_bytes[c] / 1048576.0);
+            snprintf(key, sizeof key, "crt.le_%llu.count", 1ull << c); control_field_num(r, key, (double)cls_count[c]);
+        }
+    for (int k = 0; k < 16; k++) {  // the 16 largest
+        int best = -1;
+        for (int i = 0; i < SIG; i++)
+            if (sigs[i].count && (best < 0 || sigs[i].bytes > sigs[best].bytes)) best = i;
+        if (best < 0 || sigs[best].bytes < (4u << 20)) break;
+        char key[64];
+        snprintf(key, sizeof key, "sig.%08x.le_%llu.mb", sigs[best].sig, 1ull << sigs[best].cls);
+        control_field_num(r, key, sigs[best].bytes / 1048576.0);
+        snprintf(key, sizeof key, "sig.%08x.le_%llu.count", sigs[best].sig, 1ull << sigs[best].cls);
+        control_field_num(r, key, (double)sigs[best].count);
+        sigs[best].count = 0;
+    }
+#else
+    control_fail(r, "heaps: Windows only");
+#endif
 }
 
 // ---- `memstats`: process memory, GPU memory heaps (VK_EXT_memory_budget: the whole process's use of each heap) and
@@ -358,6 +468,28 @@ static void cmd_memstats(int argc, char **argv, ControlReply *r) {
     if (GlobalMemoryStatusEx(&ms)) {
         control_field_num(r, "sys_total_mb", ms.ullTotalPhys / MB);
         control_field_num(r, "sys_used_mb", (ms.ullTotalPhys - ms.ullAvailPhys) / MB);
+    }
+#elif defined(__APPLE__)
+    // (no /proc: the task's resident size and its peak, and its physical footprint, Activity Monitor's "Memory", as
+    // private_mb; system memory in use as perfmon.c counts it: active, wired and compressed pages)
+    task_vm_info_data_t ti;
+    mach_msg_type_number_t tn = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &tn) == KERN_SUCCESS) {
+        control_field_num(r, "rss_mb", ti.resident_size / MB);
+        control_field_num(r, "rss_peak_mb", ti.resident_size_peak / MB);
+        control_field_num(r, "private_mb", ti.phys_footprint / MB);
+    }
+    static mach_port_t host;  // (one send right, kept: each mach_host_self() call adds a reference)
+    if (!host) host = mach_host_self();
+    uint64_t mem = 0;
+    size_t len = sizeof mem;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT;
+    if (!sysctlbyname("hw.memsize", &mem, &len, NULL, 0) && mem &&
+        host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &vn) == KERN_SUCCESS) {
+        uint64_t used = ((uint64_t)vm.active_count + vm.wire_count + vm.compressor_page_count) * (uint64_t)vm_kernel_page_size;
+        control_field_num(r, "sys_total_mb", mem / MB);
+        control_field_num(r, "sys_used_mb", used / MB);
     }
 #else
     FILE *f = fopen("/proc/self/status", "r");
@@ -414,10 +546,13 @@ void control_prof_init(void) {
     static const ControlCmd cmds[] = {
         {"frametrace", "start | stop | dump <path>", "Per-frame counters (builds, uploads, ASTC, waits, file reads, faults) to a CSV", cmd_frametrace},
         {"memstats", "", "Process RAM, GPU memory heaps and texture memory by kind", cmd_memstats},
+        {"heaps", "", "Windows heaps walked: the C heap's and the others' busy and committed MB, C heap by block size", cmd_heaps},
         {"frames", "[seconds]", "Frame times over the last seconds (default 5, maximum 60)", cmd_frames},
         {"sample", "start <seconds> [interval_us] | status", "Sample guest stacks to build/samples.txt; show status", cmd_sample},
         {"vkprof", "[0|1|2]", "Vulkan timers (startup setting)", cmd_vkprof},
         {"gpuprof", "", "GPU time per pass of the next frame, to the log", cmd_gpuprof},
+        {"dumpframe", "", "Every pass of the next frame as build/pass_<frame>_NNN.png (as F9)", cmd_dumpframe},
+        {"skipfs", "<hash>[,<hash>...] | off", "Skip draws of these fragment shaders (finding an effect's draws)", cmd_skipfs},
         {"threads", "", "CPU time so far of each game thread and the render threads (ms)", cmd_threads},
         {"prof", "[start | stop | toggle | status | report]", "Profiler capture (swprof.py reads the file)", cmd_prof},
     };

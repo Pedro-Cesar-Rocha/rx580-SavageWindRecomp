@@ -13,8 +13,16 @@
 
 Settings g_settings = {.pc_cursor = true};
 GameSites g_site;
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void){}
+const char *g_game_version="1.9.0";
+int items_count(void){return 0;}
+int items_base_durability(const char *actor){(void)actor;return 0;}
+void rt_equip_set_preview_tick(Cpu *c){(void)c;}
 static uint64_t now=1000000000,frame=1;
 bool menu_cursor_free(void){return false;}
+static bool own_menu;  // Savage Wind's menu is open over the game's
+bool menu_input_captured(void){return own_menu;}
 uint64_t plat_now_ns(void){return now;}
 uint64_t renderer_present_count(void){return frame;}
 static bool test_menu_ui=true;
@@ -26,7 +34,8 @@ float output_view_shape(void){return test_shape;}
 static float pause_extra;
 float output_pause_extra_y(void){return pause_extra;}
 float output_ui_extra_y(void){return 0;}
-bool input_cam_live(void){return false;}
+static bool test_cam_live;
+bool input_cam_live(void){return test_cam_live;}
 uint64_t framepace_script_frame(uint64_t value){return value;}
 void input_pc_escape(bool down){(void)down;abort();}
 void input_pc_map_axes(float out[2]){(void)out;abort();}
@@ -374,6 +383,8 @@ int main(void) {
     g_site.pause_state=GUEST_LO+0x9980;ST32(g_site.pause_state,0);
     ST32(sm+0x28,0x4b);ST8(header+0xfe,2);
     pc_cursor_frame();assert(dialogue_active&&pc_cursor_active());
+    own_menu=true;pc_cursor_frame();assert(!pc_cursor_active());  // the mouse is that menu's, #1710
+    own_menu=false;pc_cursor_frame();assert(dialogue_active&&pc_cursor_active());
     ST64(sa+8*0x4a,0);ST64(sa+8*0x49,header);
     pc_cursor_frame();assert(dialogue_active);
     ST64(header,0x7001ce59b8ull);pc_cursor_frame();assert(!dialogue_active);
@@ -385,24 +396,34 @@ int main(void) {
     rt_pc_cursor_manager(&cpu,0x7000f57da8,0x7000123404);
     assert(!click_pending&&(pc_cursor_buttons(0)&1));
     now+=60000000;assert(!(pc_cursor_buttons(0)&1));
-    // Text speed options: Fast holds Button B (bit 1) when no response choices are open.
+    // Fast affects only the active conversation's text, with no injected B.
     g_settings.text_speed = TEXT_SPEED_FAST;
-    ST8(header+0xfe,2); pc_cursor_frame(); assert(dialogue_active);
-    assert(pc_cursor_buttons(0) & 2);
-    // Response buttons suppress Fast button injection so choices are not dismissed.
-    ST64(header+0x90,node+0x40); pc_cursor_frame();
+    ST8(header+0xfe,2); ST64(header+0x318,pane); ST64(header+0x320,root);
+    pc_cursor_frame(); assert(dialogue_active);
+    assert(rt_dialogue_fast(pane) && rt_dialogue_fast(root));
+    assert(!rt_dialogue_fast(button) && !rt_dialogue_fast(0));
     assert(!(pc_cursor_buttons(0) & 2));
-    ST64(header+0x90,header+0x88); pc_cursor_frame();
-    // Instant mode pulses confirm (Button A) when dialogue begins.
+    ST64(header+0x90,node+0x40); pc_cursor_frame();
+    assert(rt_dialogue_fast(pane) && !(pc_cursor_buttons(0) & 2));
+    // Pointer mode must yield to a live camera, but Fast text still applies.
+    test_cam_live=true; pc_cursor_frame();
+    assert(!dialogue_active && rt_dialogue_fast(pane));
+    assert(!rt_dialogue_fast(button));
+    test_cam_live=false; pc_cursor_frame(); assert(dialogue_active);
+    ST8(header+0xfe,0); pc_cursor_frame(); assert(!rt_dialogue_fast(pane));
+    ST8(header+0xfe,2); ST64(header+0x90,header+0x88); pc_cursor_frame();
+    // Instant uses the native reveal path and never injects a button press.
     g_settings.text_speed = TEXT_SPEED_INSTANT;
     pc_cursor_reset();
     ST8(header+0xfe,2); pc_cursor_frame(); assert(dialogue_active);
-    assert(!(pc_cursor_buttons(0) & 1));
+    assert(rt_dialogue_instant());
+    assert(!(pc_cursor_buttons(0) & 3));
     now += 120000000;
-    assert(pc_cursor_buttons(0) & 1);
-    now += 60000000;
-    assert(!(pc_cursor_buttons(0) & 1));
+    assert(!(pc_cursor_buttons(0) & 3));
+    ST64(header+0x90,node+0x40); pc_cursor_frame();
+    assert(!(pc_cursor_buttons(0) & 3));
     g_settings.text_speed = TEXT_SPEED_NORMAL;
+    assert(!rt_dialogue_instant());
     ST8(header+0xfe,0);pc_cursor_frame();assert(!dialogue_active);
     // Preview gestures must never inject ZL or directional buttons.
     held=true;pointer_keyboard_input=false;

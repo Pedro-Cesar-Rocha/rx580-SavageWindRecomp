@@ -24,6 +24,8 @@
 //
 // The sheets are told from other textures by their contents: fs.c hashes the ones in the game's own font archives.
 #include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +37,7 @@
 #define MAX_SHEETS 64
 
 static uint64_t sheets[MAX_SHEETS];
+static const TextSheetInfo *sheet_info[MAX_SHEETS];
 static int nsheets;
 
 // (the whole sheet: the first rows of one can be empty, and the same as any other texture's)
@@ -44,8 +47,8 @@ static uint64_t sheet_hash(const uint8_t *p, size_t n) {
     return h;
 }
 
-void text_sheet_add(const uint8_t *sheet, size_t bytes) {
-    if (nsheets < MAX_SHEETS) sheets[nsheets++] = sheet_hash(sheet, bytes);
+void text_sheet_add(const uint8_t *sheet, size_t bytes, const TextSheetInfo *info) {
+    if (nsheets < MAX_SHEETS) sheet_info[nsheets] = info, sheets[nsheets++] = sheet_hash(sheet, bytes);
 }
 
 int text_sheet_count(void) { return nsheets; }
@@ -78,12 +81,19 @@ bool menu_tex_known(const uint8_t *texels, size_t bytes) {
     }
 }
 
-bool text_sheet_known(const uint8_t *texels, size_t bytes) {
-    if (!nsheets) return false;
+static int sheet_find(const uint8_t *texels, size_t bytes) {
+    if (!nsheets) return -1;
     uint64_t h = sheet_hash(texels, bytes);
     for (int i = 0; i < nsheets; i++)
-        if (sheets[i] == h) return true;
-    return false;
+        if (sheets[i] == h) return i;
+    return -1;
+}
+
+bool text_sheet_known(const uint8_t *texels, size_t bytes) { return sheet_find(texels, bytes) >= 0; }
+
+const TextSheetInfo *text_sheet_info(const uint8_t *texels, size_t bytes) {
+    int i = sheet_find(texels, bytes);
+    return i < 0 ? NULL : sheet_info[i];
 }
 
 static void catmull_weights(float t, float w[4]) {
@@ -96,54 +106,75 @@ static void catmull_weights(float t, float w[4]) {
 
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static bool upscale_layer(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, bool edges, uint8_t *dst) {
-    uint32_t dw = w * scale;
-    float *row = malloc(sizeof(float) * (size_t)dw * h);  // horizontally interpolated, one row per source row
-    uint8_t *peak = malloc((size_t)w * h);                // the highest coverage around each source texel
-    if (!row || !peak) { free(row); free(peak); return false; }
-
-    float wt[MAX_SCALE][4];
-    int shift[MAX_SCALE];
-    for (uint32_t s = 0; s < scale; s++) {
-        float p = (s + 0.5f) / scale - 0.5f;  // (texel centres of the new size, in source texels)
-        shift[s] = (int)floorf(p);
-        catmull_weights(p - floorf(p), wt[s]);
+// The source texels a texel's interpolation may read, per column (or row): its cell's, with the gutter before it
+// (cell 0 or a sheet without cells: the whole sheet). Rows count from the bottom (as stored); cells from the top.
+static void cell_span(uint32_t n, uint32_t cell, bool flip, int *lo, int *hi) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (!cell) { lo[i] = 0, hi[i] = (int)n - 1; continue; }
+        uint32_t t = flip ? n - 1 - i : i, a = t / (cell + 1) * (cell + 1), b = a + cell < n - 1 ? a + cell : n - 1;
+        lo[i] = flip ? (int)(n - 1 - b) : (int)a, hi[i] = flip ? (int)(n - 1 - a) : (int)b;
     }
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *in = src + (size_t)y * w;
-        float *out = row + (size_t)y * dw;
-        for (uint32_t x = 0; x < w; x++)
-            for (uint32_t s = 0; s < scale; s++) {
-                int b = (int)x + shift[s];
-                const float *k = wt[s];
-                out[x * scale + s] = k[0] * in[clampi(b - 1, 0, (int)w - 1)] + k[1] * in[clampi(b, 0, (int)w - 1)] +
-                                     k[2] * in[clampi(b + 1, 0, (int)w - 1)] + k[3] * in[clampi(b + 2, 0, (int)w - 1)];
+}
+
+// The three passes below, by source row: each row only reads the source (or the finished pass before it) and writes
+// its own rows, so they run on several threads. One 512x512 sheet at 4x took 18 ms on one thread (an M4), and a menu
+// uploads dozens of sheets in the frame it opens: 159 ms of a 214 ms frame when the map first opened.
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    float *row;
+    uint8_t *peak;
+    const int *xlo, *xhi, *ylo, *yhi;
+    uint32_t w, h, scale, dw;
+    bool edges;
+    float (*wt)[4];
+    const int *shift;
+} Up;
+
+static void up_horizontal(const Up *u, uint32_t y0, uint32_t y1) {
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t *in = u->src + (size_t)y * u->w;
+        float *out = u->row + (size_t)y * u->dw;
+        for (uint32_t x = 0; x < u->w; x++)
+            for (uint32_t s = 0; s < u->scale; s++) {
+                int b = (int)x + u->shift[s], lo = u->xlo[x], hi = u->xhi[x];
+                const float *k = u->wt[s];
+                out[x * u->scale + s] = k[0] * in[clampi(b - 1, lo, hi)] + k[1] * in[clampi(b, lo, hi)] +
+                                        k[2] * in[clampi(b + 1, lo, hi)] + k[3] * in[clampi(b + 2, lo, hi)];
             }
     }
-    for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++) {
+}
+
+static void up_peak(const Up *u, uint32_t y0, uint32_t y1) {
+    for (uint32_t y = y0; y < y1; y++)
+        for (uint32_t x = 0; x < u->w; x++) {
             uint8_t m = 0;
             for (int j = -1; j <= 1; j++)
                 for (int i = -1; i <= 1; i++) {
-                    uint8_t v = src[(size_t)clampi((int)y + j, 0, (int)h - 1) * w + clampi((int)x + i, 0, (int)w - 1)];
+                    uint8_t v = u->src[(size_t)clampi((int)y + j, u->ylo[y], u->yhi[y]) * u->w +
+                                       clampi((int)x + i, u->xlo[x], u->xhi[x])];
                     if (v > m) m = v;
                 }
-            peak[(size_t)y * w + x] = m;
+            u->peak[(size_t)y * u->w + x] = m;
         }
-    for (uint32_t y = 0; y < h; y++)
+}
+
+static void up_vertical(const Up *u, uint32_t y0, uint32_t y1) {
+    uint32_t dw = u->dw, scale = u->scale;
+    for (uint32_t y = y0; y < y1; y++)
         for (uint32_t s = 0; s < scale; s++) {
-            int b = (int)y + shift[s];
-            const float *k = wt[s];
-            const float *r0 = row + (size_t)clampi(b - 1, 0, (int)h - 1) * dw, *r1 = row + (size_t)clampi(b, 0, (int)h - 1) * dw,
-                        *r2 = row + (size_t)clampi(b + 1, 0, (int)h - 1) * dw, *r3 = row + (size_t)clampi(b + 2, 0, (int)h - 1) * dw;
-            uint8_t *out = dst + (size_t)(y * scale + s) * dw;
+            int b = (int)y + u->shift[s], lo = u->ylo[y], hi = u->yhi[y];
+            const float *k = u->wt[s];
+            const float *r0 = u->row + (size_t)clampi(b - 1, lo, hi) * dw, *r1 = u->row + (size_t)clampi(b, lo, hi) * dw,
+                        *r2 = u->row + (size_t)clampi(b + 1, lo, hi) * dw, *r3 = u->row + (size_t)clampi(b + 2, lo, hi) * dw;
+            uint8_t *out = u->dst + (size_t)(y * scale + s) * dw;
             for (uint32_t x = 0; x < dw; x++) {
                 float v = k[0] * r0[x] + k[1] * r1[x] + k[2] * r2[x] + k[3] * r3[x];
-                if (!edges) {
+                if (!u->edges) {
                     out[x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f);
                     continue;
                 }
-                float m = peak[(size_t)y * w + x / scale];
+                float m = u->peak[(size_t)y * u->w + x / scale];
                 if (m < 8) {  // (the empty padding between cells stays empty)
                     out[x] = 0;
                     continue;
@@ -153,21 +184,75 @@ static bool upscale_layer(const uint8_t *src, uint32_t w, uint32_t h, uint32_t s
                 out[x] = (uint8_t)(m * (t * t * (3 - 2 * t)) + 0.5f);
             }
         }
-    free(row);
-    free(peak);
+}
+
+// Rows [0, n) of one pass on up to ROW_THREADS threads, this one included. Small sheets (under 256x256 texels of
+// output) stay on this thread: starting the others would cost more than the rows.
+#define ROW_THREADS 6
+typedef struct { void (*fn)(const Up *, uint32_t, uint32_t); const Up *u; uint32_t y0, y1; } RowJob;
+static void *row_thread(void *arg) {
+    RowJob *j = arg;
+    j->fn(j->u, j->y0, j->y1);
+    return NULL;
+}
+static void rows_parallel(void (*fn)(const Up *, uint32_t, uint32_t), const Up *u, uint32_t n, uint64_t texels) {
+    uint32_t nt = texels < 65536 || n < ROW_THREADS * 4 ? 1 : ROW_THREADS;
+    if (!texels) return;
+    RowJob job[ROW_THREADS];
+    pthread_t th[ROW_THREADS];
+    bool started[ROW_THREADS] = {false};
+    for (uint32_t i = 0; i < nt; i++) job[i] = (RowJob){fn, u, (uint32_t)((uint64_t)n * i / nt), (uint32_t)((uint64_t)n * (i + 1) / nt)};
+    for (uint32_t i = 1; i < nt; i++) started[i] = pthread_create(&th[i], NULL, row_thread, &job[i]) == 0;
+    fn(u, job[0].y0, job[0].y1);
+    for (uint32_t i = 1; i < nt; i++) {
+        if (started[i]) pthread_join(th[i], NULL);
+        else fn(u, job[i].y0, job[i].y1);  // (no thread to be had: here)
+    }
+}
+
+static bool upscale_layer(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, bool edges, uint32_t cell_w, uint32_t cell_h,
+                          uint8_t *dst) {
+    uint32_t dw = w * scale;
+    float *row = malloc(sizeof(float) * (size_t)dw * h);  // horizontally interpolated, one row per source row
+    uint8_t *peak = malloc((size_t)w * h);                // the highest coverage around each source texel
+    int *xlo = malloc(sizeof(int) * w), *xhi = malloc(sizeof(int) * w), *ylo = malloc(sizeof(int) * h),
+        *yhi = malloc(sizeof(int) * h);
+    if (!row || !peak || !xlo || !xhi || !ylo || !yhi) {
+        free(row), free(peak), free(xlo), free(xhi), free(ylo), free(yhi);
+        return false;
+    }
+    // (a letter's interpolation stays in its cell: across the one-texel gutter it reached the next cell's first row,
+    // and the quads, which reach a little past their cells, showed a "y"'s old descender under it)
+    cell_span(w, cell_w, false, xlo, xhi);
+    cell_span(h, cell_h, true, ylo, yhi);
+
+    float wt[MAX_SCALE][4];
+    int shift[MAX_SCALE];
+    for (uint32_t s = 0; s < scale; s++) {
+        float p = (s + 0.5f) / scale - 0.5f;  // (texel centres of the new size, in source texels)
+        shift[s] = (int)floorf(p);
+        catmull_weights(p - floorf(p), wt[s]);
+    }
+    Up u = {src, dst, row, peak, xlo, xhi, ylo, yhi, w, h, scale, dw, edges, wt, shift};
+    uint64_t texels = (uint64_t)dw * h * scale;
+    rows_parallel(up_horizontal, &u, h, texels);
+    rows_parallel(up_peak, &u, h, edges ? texels : 0);
+    rows_parallel(up_vertical, &u, h, texels);
+    free(row), free(peak), free(xlo), free(xhi), free(ylo), free(yhi);
     return true;
 }
 
-bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, int mode, uint8_t *dst) {
+bool text_upscale(const uint8_t *src, uint32_t w, uint32_t h, uint32_t scale, int mode, uint32_t cell_w, uint32_t cell_h,
+                  uint8_t *dst) {
     if (scale < 2 || scale > MAX_SCALE || !w || !h) return false;
-    if (mode != TEXT_UP_OUTLINED) return upscale_layer(src, w, h, scale, mode == TEXT_UP_EDGES, dst);
+    if (mode != TEXT_UP_OUTLINED) return upscale_layer(src, w, h, scale, mode == TEXT_UP_EDGES, cell_w, cell_h, dst);
     size_t n = (size_t)w * h, dn = n * scale * scale;
     uint8_t *layer = malloc(n), *letter = malloc(dn);
     if (!layer || !letter) { free(layer); free(letter); return false; }
     for (size_t i = 0; i < n; i++) layer[i] = src[i] >= 128 ? 255 : (uint8_t)((src[i] * 255 + 64) / 128);  // the outline's
-    bool ok = upscale_layer(layer, w, h, scale, true, dst);
+    bool ok = upscale_layer(layer, w, h, scale, true, cell_w, cell_h, dst);
     for (size_t i = 0; i < n; i++) layer[i] = src[i] <= 128 ? 0 : (uint8_t)(((src[i] - 128) * 255 + 63) / 127);  // the letter's
-    ok = ok && upscale_layer(layer, w, h, scale, true, letter);
+    ok = ok && upscale_layer(layer, w, h, scale, true, cell_w, cell_h, letter);
     for (size_t i = 0; ok && i < dn; i++) {
         uint32_t o = dst[i], l = letter[i] < o ? letter[i] : o;
         dst[i] = (uint8_t)((o * 128 + l * 127 + 127) / 255);

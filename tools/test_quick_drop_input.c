@@ -10,14 +10,31 @@
 #include "../runtime/quick_drop_action.c"
 
 Settings g_settings;
-void act_poll(bool live) { (void)live; }
+uint64_t act_poll(bool live, uint64_t buttons, int crouch_mode, int scope_mode) {
+    (void)live; (void)crouch_mode; (void)scope_mode; return buttons;
+}
 uint64_t g_watch_lo, g_watch_hi;
-static uint64_t test_frame = 100, pointer_injection, control_injection;
+GameSites g_site;
+const char *g_game_version = "";  // (no game version: quick_drop_action.c compares it without a NULL check)
+uint64_t g_heap_max;
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+int game_opt_get(int id) { (void)id; return 0; }  // (the game's defaults: no jump swap)
+bool game_options_hold_a(void) { return false; }  // (runtime/ui/game_options.mm)
+bool ui_layout_mirror_rotate(void) { return false; }
+bool act_sprint_custom(void) { return false; }
+int16_t g_bind_key[BIND_KEY_COUNT], g_bind_key2[BIND_KEY_COUNT];  // (nothing bound)
+int16_t g_bind_pad[BIND_KEY_COUNT] = {[0 ... BIND_KEY_COUNT - 1] = -1}, g_bind_pad2[BIND_KEY_COUNT] = {[0 ... BIND_KEY_COUNT - 1] = -1};
+void act_jump_swap(bool on) { (void)on; }
+void act_moving(bool on) { (void)on; }
+static uint64_t test_frame = 100, pointer_injection, control_injection, replacement_retry;
 static bool game_menu = true;
 bool menu_input_captured(void) { return false; }
 bool menu_cursor_free(void) { return false; }
 bool framepace_title_ui(void) { return false; }
 bool framepace_menu_ui(void) { return game_menu; }
+bool framepace_quick_ui(void) { return false; }
+bool framepace_map_ui(void) { return false; }
 bool pc_cursor_map_navigation(void) { return false; }
 bool pc_cursor_rotate_drag(void) { return false; }
 uint64_t pc_cursor_buttons(uint64_t buttons) { return buttons | pointer_injection; }
@@ -71,6 +88,8 @@ int main(void) {
     // snapshot. Exercise each late producer while the real gate stays active.
     script_buttons = key_buttons = pad_buttons = pointer_injection = control_injection = 0;
     menu_confirm = false; test_frame += 20; assert(sample() == directions);
+    replacement_retry = 1ull << BTN_A; assert(sample() == directions);
+    replacement_retry = 0;
     pointer_injection = 1ull << BTN_A; assert(sample() == directions);
     pointer_injection = 0; assert(sample() == directions);
     menu_confirm = true; assert(sample() == directions);
@@ -95,3 +114,13 @@ int main(void) {
     puts("input consumption and equipped HID gate tests passed");
     return 0;
 }
+
+// These standalone tests do not own a replacement selector.
+bool quick_replace_enabled(void) { return false; }
+bool quick_replace_active(void) { return false; }
+bool quick_replace_card_drop_allowed(void) { return false; }
+bool quick_replace_card_sort_allowed(uint64_t screen) { (void)screen; return false; }
+uint64_t quick_replace_buttons(uint64_t b) { return b | replacement_retry; }
+void tilinkbeats_input(uint64_t *b, int32_t *rx, int32_t *ry, bool p, uint64_t r, uint64_t l, uint64_t rt) { (void)b, (void)rx, (void)ry, (void)p, (void)r, (void)l, (void)rt; }
+bool tilinkbeats_wheel(float notches) { (void)notches; return false; }
+bool tilinkbeats_key(int key) { (void)key; return false; }

@@ -245,6 +245,70 @@ static bool reach_tests(void) {
     return ok;
 }
 
+// A 64-bit constant load reads both words at the address from before it (#897): where its first destination is the
+// address register, the second word has to be read before that register is written.
+static bool ldc64_case(int addr, int dst, bool second_first) {
+    static uint8_t prog[0x80 + 16 * 8];
+    memset(prog, 0, sizeof prog);
+    uint64_t *code = (uint64_t *)(prog + 0x80);
+    code[0] = code[4] = code[8] = 0x001f8000fc0007e0ull;  // scheduling words
+    code[1] = mov(addr, 21);  // (an address the translator doesn't know)
+    code[2] = 0xef90000000000000ull | 3ull << 36 | 5ull << 48 | 0x10ull << 20 | (uint64_t)addr << 8 | 7ull << 16 | (uint64_t)dst;
+    code[3] = mov(2, dst);  // (the reads kept)
+    code[5] = mov(3, dst + 1);
+    code[6] = 0xe30000000007000full;  // EXIT
+    code[7] = 0xe2400fffff87000full;  // BRA self
+    ShaderKey key;
+    memset(&key, 0, sizeof key);
+    key.glsl = 1;
+    ShaderInfo *si = maxwell_translate(prog, sizeof prog, STAGE_VERTEX, &key);
+    const char *w0 = si->msl ? strstr(si->msl, ") + 16u)") : NULL, *w1 = si->msl ? strstr(si->msl, ") + 20u)") : NULL;
+    bool ok = w0 && w1 && (w1 < w0) == second_first;
+    if (!ok) printf("ldc.64 R%d, c[3][R%d]: FAILED (%s)\n", dst, addr, !si->msl ? si->error : !w0 || !w1 ? "a word is not read" : "the words' order");
+    maxwell_free(si);
+    return ok;
+}
+
+static bool ldc64_tests(void) {
+    bool ok = ldc64_case(8, 8, true);  // the address register is the first destination
+    ok &= ldc64_case(9, 8, false);     // the second
+    ok &= ldc64_case(10, 8, false);    // neither
+    printf("ldc.64 address: %s\n", ok ? "3 checks passed" : "FAILED");
+    return ok;
+}
+
+// Global memory in two bindings: the shader splits it where the runtime does (maxwell_gmem_split_at), and a split of its
+// own has translations of its own (#1748).
+static bool split_tests(void) {
+    static uint8_t prog[0x80 + 8 * 8];
+    uint64_t *code = (uint64_t *)(prog + 0x80);
+    code[0] = code[4] = 0x001f8000fc0007e0ull;  // scheduling words
+    code[1] = 0xeed0000000000000ull | 4ull << 48 | 1ull << 45 | 8ull << 8 | 7ull << 16 | 0;  // LDG R0, [R8:R9]
+    code[2] = mov(2, 0);  // (the read kept)
+    code[3] = 0xe30000000007000full;  // EXIT
+    code[5] = 0xe2400fffff87000full;  // BRA self
+    static const uint64_t at[2] = {GMEM_SPLIT, GMEM_SPLIT_IMPORT};
+    static const char *const want[2] = {"#define GSPLIT 0x1a000000u\n", "#define GSPLIT 0x30000000u\n"};
+    char variant[2][64];
+    bool ok = true;
+    maxwell_gmem_split = true;
+    for (int i = 0; i < 2; i++) {
+        maxwell_gmem_split_at = at[i];
+        ShaderKey key;
+        memset(&key, 0, sizeof key);
+        key.glsl = 1;
+        ShaderInfo *si = maxwell_translate(prog, sizeof prog, STAGE_VERTEX, &key);
+        ok &= si->msl && strstr(si->msl, want[i]);
+        snprintf(variant[i], sizeof variant[i], "%s", maxwell_translation_variant());
+        maxwell_free(si);
+    }
+    maxwell_gmem_split = false;
+    maxwell_gmem_split_at = GMEM_SPLIT;
+    ok &= variant[0][0] == 's' && strcmp(variant[0], variant[1]) != 0;
+    printf("global memory split: %s\n", ok ? "2 checks passed" : "FAILED");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s <translate.c> <count> <seed> [msl|glsl|glsl-bda|glsl-mirror|both] [dump_dir]\n", argv[0]); return 2; }
     load_patterns(argv[1]);
@@ -256,6 +320,8 @@ int main(int argc, char **argv) {
          do_glsl = strcmp(mode, "msl") != 0;
     maxwell_gmem_bda = !strcmp(mode, "glsl-bda");  // (global memory by address: Turnip)
     maxwell_gmem_mirror = !strcmp(mode, "glsl-mirror");  // (compute reads from the heap's copy in video memory: AMD)
+    // (RADV's forms: plain saturate / fmin / fmax and float -> integer, constant buffers as words; TT_PLAIN=0: off)
+    maxwell_plain_minmax = maxwell_cbuf_flat = !getenv("TT_PLAIN") || atoi(getenv("TT_PLAIN")) != 0;
     maxwell_gmem_base = 0x80000000ull;
     maxwell_gmem_size = 0x10000000ull;
 #ifdef MSL_REF
@@ -274,6 +340,8 @@ int main(int argc, char **argv) {
     if (do_glsl) { fprintf(stderr, "built without WITH_GLSL: msl mode only\n"); do_glsl = false; }
 #endif
     bool reach_ok = reach_tests();
+    reach_ok &= ldc64_tests();
+    reach_ok &= split_tests();
     static uint8_t prog[0x80 + 64 * 32 + 128];
     long msl_ok = 0, msl_fail = 0, msl_diff = 0, gl_ok = 0, gl_tfail = 0, gl_tfail_only = 0, gl_cfail = 0, gl_vfail = 0;
     long by_stage[3] = {0};
@@ -327,6 +395,9 @@ int main(int argc, char **argv) {
                     spv_diagnostic diag = NULL;
                     spv_const_binary_t bin = {(const uint32_t *)shaderc_result_get_bytes(res), shaderc_result_get_length(res) / 4};
                     spv_validator_options vo = spvValidatorOptionsCreate();
+                    // the runtime turns scalar block layout on where the device has it (RADV does): the flat constant
+                    // buffer views need it
+                    if (maxwell_cbuf_flat) spvValidatorOptionsSetScalarBlockLayout(vo, true);
                     spv_result_t vr = spvValidateWithOptions(spv, vo, &bin, &diag);
                     spvValidatorOptionsDestroy(vo);
                     if (vr != SPV_SUCCESS) {

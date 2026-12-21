@@ -18,6 +18,8 @@ Settings g_settings;
 int16_t g_bind_pad[BIND_KEY_COUNT];
 static uint64_t now_ns = 1000000000ull;
 uint64_t plat_now_ns(void) { return now_ns; }
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 static uint64_t pulse_until[BIND_PAD_COUNT], holding;
 void input_pulse(int input, uint64_t ns) { pulse_until[input] = now_ns + ns; }
 void input_hold(int input, bool down) { holding = down ? holding | 1ull << input : holding & ~(1ull << input); }

@@ -28,12 +28,18 @@ bool post_update_can_rollback(void);                 // the previous version's f
 
 typedef enum { UPDATE_IDLE, UPDATE_CHECKING, UPDATE_AVAILABLE, UPDATE_CURRENT, UPDATE_ERROR } UpdateState;
 
-// The launcher that installed this release and updates it (Quiver Launcher, GitHub Launcher, RecompLauncher), or NULL.
+// The launcher that installed this release and updates it (Quiver Launcher, GitHub Launcher, RecompLauncher), or NULL
+// (also for a nightly build under RecompLauncher, which never offers the next one: uc_launcher_updates).
 // Then update_check_start does nothing: two updaters on one folder would fight over its files. The first start of a
 // version the launcher put there still sets it up (post_update_pending), as for a zip unpacked by hand.
 const char *update_launcher(void);
 
 void update_check_start(void);  // asks SW Update, in the background (no network code in the game itself)
+// The update channel chosen (settings update_channel) for SW Update, which reads SAVAGEWIND_UPDATE_CHANNEL, and the
+// check asked again on it (Configuration > General > Updates). update_channel_nightly: what the channel is now.
+void update_channel_apply(void);
+bool update_channel_nightly(void);
+void update_check_again(void);
 UpdateState update_check_state(char *version, size_t version_size, char *message, size_t message_size);
 // Starts SW Update to install it / to go back; true: this program must quit now so its files can be replaced.
 bool update_apply_start(void);

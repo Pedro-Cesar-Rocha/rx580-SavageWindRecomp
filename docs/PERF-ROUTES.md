@@ -56,6 +56,17 @@ Every route: hour 10:00, held (`time set 10`, `time freeze`), clear weather (`SA
    `unknown`. `table` prints a memory table and a hitch-cause table after the speed table; `rehitch <dir>` works the
    hitch columns out again from the kept traces.
 
+On Vulkan the recorder can present the image after the render thread has queued it. In that case `present_ms`
+only covers the render thread's side. The frame and hitch CSVs report the other work in two columns.
+
+- `rec_wait_ms` sums time spent by callers waiting for the recorder to submit work to the driver.
+- `rec_present_ms` measures plain presents made by the recorder, including the queue and swapchain locks.
+  It stays zero when another thread presents.
+
+Each duration counts in the interval in which the call returns, even when it started in an earlier one.
+Recorder presents already in flight at trace start are not timed. The waits can overlap each other and
+the present. Don't add them to the frame time. The automatic hitch classification stays the same.
+
 `game_ms` and `render_ms` are those busy shares times the frame time. **limiter** is the largest of main busy, render
 busy and GPU time as a share of the frame time ("none" under 80%). The stack samples slow the game a little, which is why
 they come after the timed window. CPU time from `threads` is not used for the limiter: three game threads spin while
@@ -80,6 +91,17 @@ lost its camera is tried once more, in a `<run>_attempt2` folder (the failed one
 working set (`--ram-mb`, Windows; pages over it go to the standby list, so it shows trimming, not a slow page file) and
 a 2 GB card (`--vram-mb`: the budget the VRAM trim sees and the heap copy's plan), with the console's shadow
 resolution whatever the ini says. Each of the limits can be given on its own. The GPU itself stays as fast as it is.
+
+### On macOS
+
+Run it as on Linux, with `--visible`: macOS throttles a hidden window (App Nap) after about 30 s, so hidden runs measure
+that, not the game. As on Linux there is no stack sampler (`--sample 0`; main and render busy are their CPU time) and
+`pgrep` finds the other games. There is no GPU clock or load sampler, so those columns read -1. `memstats` gives the
+task's resident size as RAM and its physical footprint (Activity Monitor's "Memory") as `private_mb`.
+
+```
+python3 tools/perf_routes.py run --save <scratch save> --ini <settings> --out <dir> --size 1920x1080 --visible --sample 0
+```
 
 ### On the Steam Deck (Linux)
 

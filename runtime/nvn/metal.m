@@ -219,6 +219,7 @@ void renderer_set_scale(float sx, float sy) { g_rs_x = sx; g_rs_y = sy; }
 void renderer_get_scene_scale(float *sx, float *sy) { *sx = g_rs_x; *sy = g_rs_y; }  // (one scale for every target here)
 bool renderer_gpu_rtx(void) { return false; }  // (Video > Upscaler: DLSS needs an NVIDIA RTX GPU)
 const char *vk_hdr_icc_description(void) { return "HDR output is not available in the Metal backend."; }
+const char *vk_hdr_output_name(void) { return "SDR"; }
 
 static bool tex_scalable(const NvnTexture *t) {
     if (getenv("SAVAGEWIND_NO_SCALE")) return false;
@@ -518,6 +519,7 @@ void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t)->gpu_owned = true; 
 bool renderer_is_gpu_owned(NvnTexture *t) { return tex_backend(t)->gpu_owned; }
 
 void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
+void backend_pool_created(uint64_t addr, uint64_t size, uint32_t flags) { (void)addr; (void)size; (void)flags; }
 void backend_debug_copies_at(uint64_t addr) { (void)addr; }
 
 // Host-produced texel data (decoded video): upload straight into the Metal texture.
@@ -932,6 +934,14 @@ void backend_represent(void) {
     else SDL_Delay(16);
 }
 
+// (NVIDIA Reflex is the Vulkan backend's: nothing here)
+bool backend_latency_on(void) { return false; }
+uint64_t backend_frame_start(void) { return 0; }
+bool backend_frame_paced(void) { return false; }
+void backend_frame_end(uint64_t frame) { (void)frame; }
+void backend_frame_submit(uint64_t frame) { (void)frame; }
+void backend_present_frame(NvnTexture *t, uint64_t frame) { (void)frame; backend_present(t); }
+
 void backend_present(NvnTexture *t) {
     g_last_presented = t;
     extern void renderer_submit(void);
@@ -1067,6 +1077,10 @@ void backend_present(NvnTexture *t) {
     test_warp_frame(total_frames);
     extern void weather_frame(void);  // runtime/weather.c (Cheats > Weather, `weather`)
     weather_frame();
+    extern void blood_moon_frame(void);  // runtime/blood_moon.c (Cheats > Blood moon now, the console's bloodmoon)
+    blood_moon_frame();
+    extern void fast_travel_frame(void);  // runtime/event_flow.c (Gameplay > Skip fast travel animation)
+    fast_travel_frame();
     extern void control_frame(uint64_t frame);  // runtime/control.c (SAVAGEWIND_CONTROL)
     control_frame(total_frames);
     static long shot_every = -1;
@@ -1165,6 +1179,7 @@ int ui_run(void) {
         while (SDL_GetTicks() - t0 < 16 && SDL_WaitEventTimeout(&e, 16)) {
             if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); exit(0); }
             if (input_user_blocked(&e)) continue;  // scripted test runs: the real keyboard / mouse / pads do nothing
+            input_pointer_event(&e);
             if (menu_handle_event(&e)) continue;
             input_handle_event(&e);
         }

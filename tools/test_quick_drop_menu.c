@@ -2,6 +2,11 @@
 #include <assert.h>
 #include <sys/mman.h>
 #include "../runtime/quick_drop.c"
+void quick_replace_durability(uint64_t screen, int count, int selected, bool bottom) {
+    (void)screen; (void)count; (void)selected; (void)bottom;
+}
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 
 GameSites g_site;
 static bool enabled = true, available = true, duplicate;
@@ -66,5 +71,15 @@ int main(void) {
     enabled = true; available = false;
     edge(&c, QUICK_DROP_BUTTON); assert(requests == 1);
     quick_drop_reset(); assert(!menu_screen && !menu_buttons && !atomic_load(&drop_hint));
-    puts("ok: held-Y entry, one request per edge, exact locked identity, CPU preservation, Back priority and disabled guards");
+    puts("ok: held-X entry, one request per edge, exact locked identity, CPU preservation, Back priority and disabled guards");
 }
+
+// These standalone tests do not own a replacement selector.
+bool quick_replace_enabled(void) { return false; }
+bool quick_replace_active(void) { return false; }
+bool quick_replace_card_drop_allowed(void) { return false; }
+bool quick_replace_card_sort_allowed(uint64_t screen) { (void)screen; return false; }
+bool quick_replace_menu(Cpu *c) { (void)c; return false; }
+bool quick_replace_bottom_layout(void) { return false; }
+
+Settings g_settings;

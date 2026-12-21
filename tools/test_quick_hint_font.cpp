@@ -9,11 +9,13 @@
 extern "C" {
 #include "../runtime/settings.h"
 #include "../runtime/input_bind.h"
+#include "../runtime/game_sites.h"
 const char *g_romfs_dir;
 Settings g_settings;
 static int device = DEVICE_PAD, family;
 int input_last_device(void) { return device; }
 int input_pad_family(void) { return family; }
+bool settings_steam_deck(void) { return false; }
 bool pc_cursor_preview_active(void) { return false; }
 bool pc_cursor_sensor_active(void) { return false; }
 bool rt_resource(const char *name, const char *dev_rel, char *out, size_t cap) {
@@ -24,9 +26,19 @@ bool rt_resource(const char *name, const char *dev_rel, char *out, size_t cap) {
     fclose(file);
     return true;
 }
+// Reached by glyphs.c and runtime/hle/bindings.c, which the font loader links; none is exercised here.
+GameSites g_site;  // (no game: bindings.c finds no HUD prompt)
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+bool framepace_dialogue_ui(void) { return false; }
+bool input_cam_live(void) { return false; }
+bool input_pad_id_sensor_only(SDL_JoystickID id) { (void)id; return false; }  // (runtime/hle/input.c)
+bool input_toggle_sprint_action(bool held) { return held; }  // (runtime/hle/input.c)
+uint64_t framepace_period_ns(void) { return 0; }
+const char *collectibles_region_name(int) { return NULL; }  // (runtime/collectibles.c: no region labels)
 }
 const char *tr(const char *s) {
-    return !strcmp(s, "Sort") ? "Сортировать" : !strcmp(s, "Drop") ? "Выбросить" : !strcmp(s, "Back") ? "Назад" : s;
+    return !strcmp(s, "Sort") ? "Сортировать" : !strcmp(s, "Drop") ? "Выбросить" : !strcmp(s, "Back") ? "Назад" : !strcmp(s, "Replace") ? "Заменить" : s;
 }
 
 static std::vector<unsigned char> button_mask(int kind) {
@@ -67,6 +79,10 @@ int main(int argc, char **argv) {
     assert(text->FindGlyphNoFallback(0x440)); // Cyrillic р from the translated Sort label
     assert(text->FindGlyphNoFallback(0x412)); // Cyrillic В from Drop
     assert(text->FindGlyphNoFallback(0x44b)); // ы from Drop
+    assert(text->FindGlyphNoFallback(0x417)); // З from Replace
+    assert(text->FindGlyphNoFallback(0x43c)); // м from Replace
+    assert(text->FindGlyphNoFallback(0x435)); // е from Replace
+    assert(text->FindGlyphNoFallback(0x43d)); // н from Replace
     assert(text->FindGlyphNoFallback(0x421)); // С appears only in the translated Sort label
     assert(buttons->FindGlyphNoFallback(0xe041));
     assert(text->CalcTextSizeA(32, FLT_MAX, 0, "Сортировать").x > 100);
@@ -110,6 +126,9 @@ int main(int argc, char **argv) {
     assert(button_mask(ICONS_AUTO) == ps_remapped);
     device = DEVICE_KEYBOARD;
     assert(button_mask(ICONS_AUTO) == mouse);
+    // A controller picked in Button icons keeps its buttons while the keyboard and mouse are in use: a Steam Deck's
+    // trackpad camera is a mouse (#1770)
+    assert(button_mask(ICONS_PLAYSTATION) == ps_remapped);
 
     // A synthetic replacement sheet must retain its own art, like a mod.
     std::vector<unsigned char> modified(0x20000, 0), linear(0x20000, 0x5a), before = linear;

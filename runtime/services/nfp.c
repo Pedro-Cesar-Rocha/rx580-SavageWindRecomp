@@ -15,6 +15,7 @@
 #include <time.h>
 
 #include "../amiibo.h"
+#include "../settings.h"
 #include "../hle.h"
 #include "../ipc.h"
 
@@ -26,9 +27,9 @@ enum { E_DEVICE_NOT_FOUND = 64, E_WRONG_STATE = 73, E_TAG_REMOVED = 97, E_NOT_SE
 
 static _Atomic int g_state = DEV_INITIALIZED;  // the reader's
 static _Atomic int g_fig = -1;                 // the figure on it (amiibo_at), -1 none
+static uint8_t g_uid[7];                       // active tag UID (the figure's own)
 static bool g_initialized;
 static KEvent *g_activate, *g_deactivate;
-static uint32_t g_activate_h, g_deactivate_h, g_avail_h;
 // the mounted figure's game data
 static uint8_t g_area[AREA_SIZE];
 static int g_area_size = -1;  // -1: none on the figure
@@ -39,7 +40,8 @@ static bool g_data_ok;     // ... read with the amiibo keys
 
 RT_ON_RESET(nfp_reset) {
     g_state = DEV_INITIALIZED, g_fig = -1, g_initialized = false;
-    g_activate = g_deactivate = NULL, g_activate_h = g_deactivate_h = g_avail_h = 0;
+    memset(g_uid, 0, sizeof g_uid);
+    g_activate = g_deactivate = NULL;
     g_area_size = -1, g_area_open = g_area_dirty = false, g_data_ok = false;
 }
 
@@ -87,6 +89,7 @@ static void nfp_user(Service *s, IpcReq *req, IpcResp *resp) {
         int i = amiibo_on_reader();
         g_fig = i, g_state = i >= 0 ? DEV_FOUND : DEV_SEARCHING;
         if (i >= 0) {
+            memcpy(g_uid, amiibo_at(i)->uid, 7);
             LOG("[nfp] %s on the reader\n", amiibo_at(i)->name);
             fire(g_activate);
         } else {
@@ -152,7 +155,7 @@ static void nfp_user(Service *s, IpcReq *req, IpcResp *resp) {
         int st = g_state;
         if (st != DEV_FOUND && st != DEV_MOUNTED) { resp->result = NFP_ERROR(st == DEV_REMOVED ? E_TAG_REMOVED : E_WRONG_STATE); break; }
         uint8_t t[0x58] = {0};
-        memcpy(t, amiibo_at(g_fig)->uid, 7);
+        memcpy(t, g_uid, 7);
         t[0x0a] = 7, t[0x20] = 1, t[0x24] = 2;
         write_out(req, t, sizeof t);
         break;
@@ -195,17 +198,14 @@ static void nfp_user(Service *s, IpcReq *req, IpcResp *resp) {
     }
     // (a new event each time: the game closes the last one's handle when it finalizes the reader)
     case 17:  // AttachActivateEvent
-        g_activate = kernel_create_event_pair(&(uint32_t){0}, &g_activate_h);
-        resp->copy_handles[resp->ncopy++] = g_activate_h;
+        resp->copy_handles[resp->ncopy++] = kernel_create_event(&g_activate);
         if (g_state == DEV_FOUND) fire(g_activate);  // (the figure was put on the reader before the game asked)
         break;
     case 18:  // AttachDeactivateEvent
-        g_deactivate = kernel_create_event_pair(&(uint32_t){0}, &g_deactivate_h);
-        resp->copy_handles[resp->ncopy++] = g_deactivate_h;
+        resp->copy_handles[resp->ncopy++] = kernel_create_event(&g_deactivate);
         break;
     case 23:  // AttachAvailabilityChangeEvent
-        kernel_create_event_pair(&(uint32_t){0}, &g_avail_h);
-        resp->copy_handles[resp->ncopy++] = g_avail_h;
+        resp->copy_handles[resp->ncopy++] = kernel_create_event(NULL);
         break;
     case 19: OUT(uint32_t, 0) = g_initialized ? 1 : 0; resp_size(resp, 4); break;  // GetState
     case 20: OUT(uint32_t, 0) = (uint32_t)g_state; resp_size(resp, 4); break;    // GetDeviceState

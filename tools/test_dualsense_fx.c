@@ -9,6 +9,8 @@
 
 Settings g_settings = {.rumble = true, .rumble_strength = 100};
 uint64_t plat_now_ns(void) { return 0; }
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 void dualsense_trigger_event(int ev, int arg) { (void)ev, (void)arg; }
 void dualsense_glow(int kind, float strength) { (void)kind, (void)strength; }
 

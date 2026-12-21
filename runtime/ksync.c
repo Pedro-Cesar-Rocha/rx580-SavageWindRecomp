@@ -68,7 +68,7 @@ static void spin_update(void) {
     const char *sp = getenv("SAVAGEWIND_KSYNC_SPIN");
     long us = sp ? atol(sp) : 20;
     int cpus = plat_cpu_count();
-    __atomic_store_n(&g_spin_ns, (!sp && cpus < 6) || us < 0 ? 0 : (uint64_t)us * 1000, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_spin_ns, us <= 0 || (!sp && (cpus < 6 || !plat_spin_default())) ? 0 : (uint64_t)us * 1000, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&m);
 }
 static void ksync_setup(void) {

@@ -7,6 +7,7 @@
 #include "hle.h"
 #include "settings.h"
 #include "quick_drop_action.h"
+#include "quick_replace.h"
 
 extern uint64_t input_buttons_now(void);
 extern void input_consume_buttons(uint64_t);
@@ -69,6 +70,12 @@ bool quick_drop_action_enabled(void) {
     return g_settings.quick_drop && !strcmp(g_game_version, "1.9.0");
 }
 
+// Both frontends use the guarded native action. Ordinary Y remains gated by
+// quick_drop_action_enabled; replacement can request only its owned selector.
+static bool drop_action_enabled(void) {
+    return quick_drop_action_enabled() || (quick_replace_enabled() && quick_replace_active());
+}
+
 static bool drop_range(uint64_t addr, uint64_t size) {
     return addr >= GUEST_LO && addr < GUEST_HI && size <= GUEST_HI - addr;
 }
@@ -125,7 +132,8 @@ static bool drop_allowed(Cpu *scratch, uint64_t item, int type, int value, const
     if (drop_call(scratch, g_site.quick_drop_trash_prohibited, 0, 0, 0)) return drop_reject("TrashProhibition");
     if (drop_call(scratch, g_site.quick_sort_player_busy, 0, 0, 0)) return drop_reject("ChangeEquipProhibition");
     if (drop_call(scratch, g_site.quick_sort_event, 0, 0, 0)) return drop_reject("active-event");
-    if (drop_call(scratch, g_site.quick_sort_modal, 0, 0, 0)) return drop_reject("screen-0xb-open");
+    if (drop_call(scratch, g_site.quick_sort_modal, 0, 0, 0) && !quick_replace_card_drop_allowed())
+        return drop_reject("screen-0xb-open");
     if (!drop_range(g_site.actor_info, 8)) return drop_reject("missing-actor-info-site");
     uint64_t info = LD64(g_site.actor_info);
     if (!drop_range(g_site.player_info, 8)) return drop_reject("missing-player-info-site");
@@ -178,24 +186,28 @@ static bool drop_cache_compatible(uint64_t cached, uint64_t item, bool equipped)
 
 // The equipped flag is authoritative only when one live category entry owns
 // it. Pin that identity before preparing the native pause-style snapshot.
-static bool drop_unique_equipped(Cpu *cpu, uint64_t mgr, uint64_t item, int type) {
+static int drop_equipped_count(Cpu *cpu, uint64_t mgr, uint64_t item, int type, bool *target) {
     int tabs = (int32_t)LD32(mgr + 0x44498), equipped = 0;
-    bool target = false;
-    if (tabs < 1 || tabs > 50) return false;
+    if (tabs < 1 || tabs > 50) return -1;
     for (int tab = 0; tab < tabs; tab++) {
         int count = (int32_t)drop_call(cpu, g_site.pouch_page_count, mgr, tab, 0);
-        if (count < 0 || count > 20) return false;
+        if (count < 0 || count > 20) return -1;
         for (int slot = 0; slot < count; slot++) {
             uint64_t candidate = drop_call(cpu, g_site.pouch_page_item, mgr, tab, slot);
             if (!candidate) continue;
-            if (!drop_range(candidate, 0x26)) return false;
+            if (!drop_range(candidate, 0x26)) return -1;
             if ((int32_t)LD32(candidate + 0x18) == type && LD8(candidate + 0x24)) {
                 equipped++;
-                target |= candidate == item;
+                if (target) *target |= candidate == item;
             }
         }
     }
-    return equipped == 1 && target;
+    return equipped;
+}
+
+static bool drop_unique_equipped(Cpu *cpu, uint64_t mgr, uint64_t item, int type) {
+    bool target = false;
+    return drop_equipped_count(cpu, mgr, item, type, &target) == 1 && target;
 }
 
 static void drop_execute(Cpu *c);
@@ -209,7 +221,7 @@ void quick_drop_action_request(Cpu *c, uint64_t screen, uint64_t mgr, uint64_t i
                                int tab, int slot, const char *name) {
     if (equipped_drop.active || pending_drop.item) return;
     drop_result = QUICK_DROP_REJECTED;
-    if (!drop_ready || !quick_drop_action_enabled() || pending_drop.item || !name ||
+    if (!drop_ready || !drop_action_enabled() || pending_drop.item || !name ||
         !drop_range(screen, 0x38e5) || !drop_range(mgr, 0x45000) ||
         !drop_range(item, 0x38) || tab < 0 || tab >= 50 || slot < 0 || slot >= 20 ||
         strnlen(name, DROP_NAME_CAP) >= DROP_NAME_CAP) return;
@@ -246,7 +258,7 @@ void quick_drop_action_request(Cpu *c, uint64_t screen, uint64_t mgr, uint64_t i
 static void drop_execute(Cpu *c) {
     uint64_t screen = c->x[0];
     if (equipped_drop.active) return;
-    if (!quick_drop_action_enabled()) { memset(&pending_drop, 0, sizeof pending_drop); drop_result = QUICK_DROP_REJECTED; return; }
+    if (!drop_action_enabled()) { memset(&pending_drop, 0, sizeof pending_drop); drop_result = QUICK_DROP_REJECTED; return; }
     // A request belongs to the menu state in which it was queued. If that
     // screen has moved on, do not leave it armed for a later menu session.
     if (pending_drop.item && pending_drop.screen == screen &&
@@ -359,6 +371,10 @@ static void drop_release_indices(Cpu *cpu) {
     drop_call(cpu, g_site.actor_index_release, drop_links + 0x10, 0, 0);
 }
 
+static bool drop_hand_stable(uint64_t actor) {
+    return drop_range(actor, 0xfa0) && LD8(actor + 0x64) == 1 && !LD8(actor + 0x934) && LD64(actor + 0x190);
+}
+
 // Called with the source pouch identity pinned. All checks and reference
 // acquisition precede invalidation; after trashItem this code never reads item.
 static bool drop_equipped_begin(Cpu *cpu, const DropRequest *request, int tab, int slot) {
@@ -377,8 +393,7 @@ static bool drop_equipped_begin(Cpu *cpu, const DropRequest *request, int tab, i
     drop_call(cpu, g_site.pouch_unlock, pending_mutex, 0, 0);
     if (equip_pending || drop_pending) return drop_reject("equipped-category-already-pending");
     uint64_t actor = drop_call(cpu, g_site.player_equipment, player, category, 0);
-    if (!drop_range(actor, 0xfa0) || LD8(actor + 0x64) != 1 ||
-        LD8(actor + 0x934) || !LD64(actor + 0x190))
+    if (!drop_hand_stable(actor))
         return drop_reject("equipped-actor-not-stable");
     if (!drop_call(cpu, g_site.actor_link_alive, actor + 0x938, 0, 0))
         return drop_reject("equipped-actor-owner-missing");
@@ -459,6 +474,29 @@ static bool drop_equipped_begin(Cpu *cpu, const DropRequest *request, int tab, i
     return true;
 }
 
+// The pouch equips what a chest gives to an empty hand and the game creates its actor, but Link only takes it in the
+// equip animation of the chest's demo or when player+c98 bit 5 says so (native virtual+858 sets it too). The shortened
+// event of a replacement has no time for that animation: he stayed without the weapon until the next change (#1638).
+bool quick_drop_action_hand_ready(Cpu *c, int category) {
+    Cpu scratch;
+    if (!quick_drop_action_init() || category < 0 || category > 2 || !drop_scratch(c, &scratch)) return true;
+    uint64_t site = LD64(g_site.replace_pouch_manager_slot), mgr = drop_range(site, 8) ? LD64(site) : 0;
+    uint64_t player = drop_player(&scratch);
+    if (!drop_range(mgr, 0x45000) || !drop_range(player, 0x1471)) return true;
+    const int type = category == 0 ? 0 : category == 1 ? 3 : 1;
+    drop_call(&scratch, g_site.pouch_lock, mgr + 0x28, 0, 0);
+    bool equipped = drop_equipped_count(&scratch, mgr, 0, type, NULL) > 0;
+    drop_call(&scratch, g_site.pouch_unlock, mgr + 0x28, 0, 0);
+    uint64_t actor = drop_call(&scratch, g_site.player_equipment, player, category, 0);
+    if (!equipped || drop_hand_stable(actor)) return true;
+    if (!actor) {
+        drop_call(&scratch, g_site.pouch_lock, player + 0xc58, 0, 0);
+        ST32(player + 0xc98, LD32(player + 0xc98) | 0x20);
+        drop_call(&scratch, g_site.pouch_unlock, player + 0xc58, 0, 0);
+    }
+    return false;
+}
+
 void quick_drop_action_tick(Cpu *c) {
     if (!drop_ready || strcmp(g_game_version, "1.9.0")) return;
     // Remember this callback's native input before Menu::execute can admit a
@@ -477,9 +515,10 @@ void quick_drop_action_tick(Cpu *c) {
     bool identity = drop_player(&scratch) == player &&
         drop_resolve(&scratch, equipped_drop.actor_link, drop_links + 0x20, actor) &&
         drop_resolve(&scratch, drop_links + 0x10, drop_links + 0x38, player);
+    // The slot may already hold a different instance by the time this callback runs.
     if (identity && atomic_load(&drop_actor_consumed) && !LD8(player + 0x1120 + equipped_drop.actor_category) &&
         !LD8(player + drop_pending_offset(equipped_drop.actor_category)) &&
-        !drop_call(&scratch, g_site.player_equipment, player, equipped_drop.actor_category, 0) &&
+        drop_call(&scratch, g_site.player_equipment, player, equipped_drop.actor_category, 0) != actor &&
         LD8(actor + 0x920) == 0xff && !LD8(actor + 0x934) &&
         !drop_call(&scratch, g_site.actor_link_alive, actor + 0x938, 0, 0) &&
         !drop_call(&scratch, g_site.actor_link_alive, actor + 0x958, 0, 0)) {

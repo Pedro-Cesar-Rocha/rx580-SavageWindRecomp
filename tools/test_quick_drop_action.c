@@ -4,6 +4,8 @@
 #include <sys/mman.h>
 #include <stdio.h>
 #include "../runtime/quick_drop_action.c"
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 
 Settings g_settings;
 GameSites g_site;
@@ -16,7 +18,7 @@ static uint64_t native_equipment, current_player, frame, consumed;
 static bool owner_attached, weak_links, retain_failure, interleave_drop, protect_after_discard, consume_scheduler_immediately, snapshot_failure;
 static int sweeps;
 static int widget_count, widget_cursor;
-static bool sword_special;
+static bool sword_special, replace_enabled, replace_owned, replace_modal;
 static bool lookup_ok = true, tag_important, tag_notdrop, trash, equip_ban, event, popup, player_ban;
 static uint64_t inventory[2][2];
 static int counts[2];
@@ -63,8 +65,8 @@ GuestFn dispatch_lookup(uint64_t address) {
 void guest_call(Cpu *c, uint64_t fn) {
     assert(c->x[3] == 0);
     assert(c->sp == stack - 0x100);
-    if (fn == g_site.pouch_lock) { assert(c->x[0] == mgr + 0x28 || c->x[0] == player + 0xeb8 || c->x[0] == player + 0x13a0 || c->x[0] == player + 0x13e8 || c->x[0] == player + 0x1430); depth++; c->x[0] = 0; }
-    else if (fn == g_site.pouch_unlock) { assert(c->x[0] == mgr + 0x28 || c->x[0] == player + 0xeb8 || c->x[0] == player + 0x13a0 || c->x[0] == player + 0x13e8 || c->x[0] == player + 0x1430); assert(depth > 0); depth--; c->x[0] = 0; }
+    if (fn == g_site.pouch_lock) { assert(c->x[0] == mgr + 0x28 || c->x[0] == player + 0xc58 || c->x[0] == player + 0xeb8 || c->x[0] == player + 0x13a0 || c->x[0] == player + 0x13e8 || c->x[0] == player + 0x1430); depth++; c->x[0] = 0; }
+    else if (fn == g_site.pouch_unlock) { assert(c->x[0] == mgr + 0x28 || c->x[0] == player + 0xc58 || c->x[0] == player + 0xeb8 || c->x[0] == player + 0x13a0 || c->x[0] == player + 0x13e8 || c->x[0] == player + 0x1430); assert(depth > 0); depth--; c->x[0] = 0; }
     else if (fn == g_site.pouch_page_count) {
         assert(depth == 1 && c->x[0] == mgr && c->x[1] < 2);
         c->x[0] = counts[c->x[1]];
@@ -472,6 +474,22 @@ int main(void) {
     assert(sweeps == 1 && discarded == 1 && schedules == 1 && actor_drops == 1);
     assert(quick_drop_action_filter_buttons(UINT64_MAX) == UINT64_MAX);
     g_settings.quick_drop = true;
+    // A same-type replacement can occupy the slot before the UI observes detach.
+    setup(); ST8(item + 0x24, 1); native_equipment = equipment;
+    request(&c); quick_drop_action_close(&c);
+    assert(quick_drop_action_busy() && discarded == 1);
+    consume_native_drop(&c);
+    ST8(player + 0x1120, 0);
+    native_equipment = equipment;
+    quick_drop_action_tick(&ui);
+    assert(quick_drop_action_busy() && !sweeps); // The outgoing instance still occupies the slot.
+    uint64_t replacement = equipment + 0x2000;
+    ST64(replacement + 0x10, LD64(equipment + 0x10));
+    native_equipment = replacement;
+    quick_drop_action_tick(&ui);
+    assert(!quick_drop_action_busy() && quick_drop_action_result() == QUICK_DROP_COMPLETE);
+    assert(sweeps == 1 && discarded == 1 && actor_drops == 1 && native_equipment == replacement);
+    assert(quick_drop_action_filter_buttons(UINT64_MAX) == UINT64_MAX);
     // Scheduler may execute immediately too, with the source item page
     // inaccessible already. Completion still awaits the guest driver/sweep.
     setup(); ST8(item + 0x24, 1); ST64(mgr + 0x447e0, item); native_equipment = equipment;
@@ -518,6 +536,41 @@ int main(void) {
     assert(quick_drop_action_busy()); // settings/timeout cannot roll back invalidation
     quick_drop_action_reset(); assert(!quick_drop_action_busy());
 
+    // #1638: equipped in the pouch but not in Link's hand (a chest's award): ask the game to hand it over, then wait.
+    for (int category = 0; category < 3; category++) {
+        static const int types[] = {0, 3, 1};
+        setup(); ST32(item + 0x18, types[category]);
+        ST64(info + 0x700, mgr); g_site.replace_pouch_manager_slot = info + 0x708; ST64(info + 0x708, info + 0x700);
+        ST32(player + 0xc98, 2); native_equipment = 0;
+        assert(quick_drop_action_hand_ready(&c, category) && LD32(player + 0xc98) == 2);  // (nothing equipped)
+        ST8(item + 0x24, 1);
+        assert(!quick_drop_action_hand_ready(&c, category) && LD32(player + 0xc98) == 0x22);
+        assert(quick_drop_action_hand_ready(&c, (category + 1) % 3));  // (another category's item does not count)
+        ST32(player + 0xc98, 2); native_equipment = equipment; ST8(equipment + 0x64, 0);
+        assert(!quick_drop_action_hand_ready(&c, category) && LD32(player + 0xc98) == 2);  // (there, not ready yet)
+        ST8(equipment + 0x64, 1);
+        assert(quick_drop_action_hand_ready(&c, category) && !discarded && !depth);
+    }
+    g_site.replace_pouch_manager_slot = 0;
+
+    // Only an owned replacement selector may use the action while Y is off.
+    setup(); g_settings.quick_drop = false;
+    replace_enabled = true; replace_owned = false;
+    reject_case(&c);
+    replace_owned = true; popup = true;
+    reject_case(&c); // An unrelated modal remains prohibited.
+    replace_modal = true; event = true;
+    reject_case(&c); // The card exception never bypasses active events.
+    event = false;
+    request(&c); quick_drop_action_close(&c);
+    assert(discarded == 1 && !quick_drop_action_enabled());
+    replace_enabled = replace_owned = replace_modal = false;
     puts("quick-drop action tests passed");
     return 0;
 }
+
+// These standalone tests do not own a replacement selector.
+bool quick_replace_enabled(void) { return replace_enabled; }
+bool quick_replace_active(void) { return replace_owned; }
+bool quick_replace_card_drop_allowed(void) { return replace_modal; }
+bool quick_replace_card_sort_allowed(uint64_t screen) { (void)screen; return false; }

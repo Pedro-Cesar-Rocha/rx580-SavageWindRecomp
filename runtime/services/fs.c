@@ -7,14 +7,24 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
+#include <libavutil/mem.h>
+#include <libavutil/sha.h>
+
+#include "../achievements.h"
+#include "../codemods.h"
+#include "../dlc_check.h"
+#include "../benchmark.h"
 #include "../game_sites.h"
+#include "../framepace.h"
 #include "../hle.h"
 #include "../ipc.h"
 #include "../language.h"
@@ -26,12 +36,17 @@
 #include "../settings.h"
 #include "../shrine_sensor.h"
 #include "../dualsense.h"
+#include "../music_volume.h"
 #include "archive.h"
 #include "fs_layout.h"
+#include "save_convert.h"
+#include "save_history_play.h"
 #include "save_profiles.h"
+#include "../mods.h"
 #include "../perfcount.h"
 #include "../platform.h"
 #include "../game_place.h"
+#include "../map_stamps.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -46,8 +61,10 @@ typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; }
 typedef struct { uint64_t off, size; uint8_t *data; } Patch;
 // Lets the runtime see which game files are being streamed (e.g. which level is loading).
 typedef struct { uint64_t off, size; char *path; uint32_t meta; } RomFile;
-// Redirected voice files that got bigger than the game's own (voice_redirect), for rstb_patch
-typedef struct { const char *path; uint64_t grow; } GrownFile;
+// Files that got bigger than the game's own, by their ResourceSizeTable name, for rstb_patch: redirected voices
+// (voice_redirect), the HUD's layout (hud_letters_patch) and the overlay folder's replacements (mod: a mod's own table
+// already sizes those)
+typedef struct { const char *path; uint64_t grow; bool mod; } GrownFile;
 // A RomFS image the game reads and what Savage Wind changes in it: the game's own (base + update, extracted/romfs)
 // and each add-on content's (extracted/aoc<index>). Both get the same changes (voices, overlay folder,
 // ResourceSizeTable, HUD letters); the functions below work on R, the image being indexed.
@@ -68,16 +85,25 @@ typedef struct {
     uint8_t *rstb_blob;      // the patched ResourceSizeTable served from memory (rstb_patch)
     uint8_t *hud_pack;       // Pack/Bootup.pack with the HUD letters patched (hud_letters_patch)
     size_t hud_pack_size;
+    uint8_t *title_pack;     // Pack/Title.pack with the title screen's footer and Achievements button (title_footer_patch)
     uint8_t *voice_banks;    // the text language's voice banks with the chosen voices' lengths (bars_hybrid)
+    uint8_t **voice_packs;   // Pack/TitleBG_*.pack with the chosen voices' NV_Custom_NoActor.bars / StaticVoicePack.ssarc
+    int nvoice_packs;
+    uint8_t *font_arcs[8];   // Font/Font_*.sbfarc with the HUD letters' cells as wide as the letters (font_widths_patch)
 } RomImage;
 #define AOC_MAX 8
 static RomImage images[1 + AOC_MAX];  // [0] the game's, [index] add-on content
 static RomImage *R = &images[0];
 static FsInventoryClipLayout inventory_clip_layout;
 static _Atomic bool inventory_clip_layout_valid;
+static _Atomic bool game_image_open;  // images[0] is open and indexed (fs_game_files_open)
+static pthread_mutex_t game_file_lock = PTHREAD_MUTEX_INITIALIZER;  // held while fs_game_file reads images[0]
 
 // Reboot: the next boot builds its own index / overlay when the game opens the RomFS again.
 RT_ON_RESET(fs_reset) {
+    pthread_mutex_lock(&game_file_lock);  // (first: no fs_game_file reads the image while it closes, or after)
+    atomic_store_explicit(&game_image_open, false, memory_order_release);
+    pthread_mutex_unlock(&game_file_lock);
     for (int k = 0; k <= AOC_MAX; k++) {
         RomImage *m = &images[k];
         for (int i = 0; i < m->ov_n; i++) {
@@ -86,7 +112,10 @@ RT_ON_RESET(fs_reset) {
         }
         for (int i = 0; i < m->npatches; i++) free(m->patches[i].data);  // (ov_meta and the extended table are among these)
         for (int i = 0; i < m->rom_nfiles; i++) free(m->rom_files[i].path);
-        free(m->ov), free(m->rom_files), free(m->grown), free(m->rstb_blob), free(m->hud_pack), free(m->voice_banks);
+        free(m->ov), free(m->rom_files), free(m->grown), free(m->rstb_blob), free(m->hud_pack), free(m->title_pack), free(m->voice_banks);
+        for (int p = 0; p < m->nvoice_packs; p++) free(m->voice_packs[p]);
+        free(m->voice_packs);
+        for (int f = 0; f < 8; f++) free(m->font_arcs[f]);
         romfs_image_close(m->img);
         *m = (RomImage){0};
     }
@@ -95,21 +124,7 @@ RT_ON_RESET(fs_reset) {
     g_save_dir = "save";
 }
 
-// The RomFS overlay folder (SAVAGEWIND_ROMFS_OVERLAY), or NULL
-static const char *overlay_dir(void) {
-    const char *e = getenv("SAVAGEWIND_ROMFS_OVERLAY");
-    return e && *e ? e : NULL;
-}
-
-// Host path of the overlay's replacement for RomFS file `path` (relative, e.g. "Actor/ActorInfo.product.sbyml"); an
-// add-on content's files are in the folder's aoc/0010/
-static bool overlay_file(const char *path, char *out, size_t cap) {
-    const char *dir = overlay_dir();
-    if (!dir) return false;
-    snprintf(out, cap, "%s/%s%s", dir, R->ov_sub ? R->ov_sub : "", path);
-    struct stat sb;
-    return stat(out, &sb) == 0 && S_ISREG(sb.st_mode);
-}
+// The overlay layer support lives in runtime/mods.c (mods_find_file, mods_active_*)
 
 static int rom_cmp(const void *a, const void *b) {
     const RomFile *x = a, *y = b;
@@ -136,7 +151,8 @@ static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, cha
 // ---- files the overlay ADDS (names the game's RomFS doesn't have). The game parses the
 // RomFS tables itself, so they're extended: a copy of the file-meta table with the new entries appended (linked
 // into their directory's file list and the name hash buckets) is placed past the end of the image, the header,
-// directory table and hash table are patched to match. New files must go into existing directories.
+// directory table and hash table are patched to match. Directories the game doesn't have are added the same way: the
+// directory table moves past the end of the image too.
 static uint32_t romfs_hash(uint32_t parent, const char *name, uint32_t len) {
     uint32_t hash = parent ^ 123456789;
     for (uint32_t i = 0; i < len; i++) { hash = (hash >> 5) | (hash << 27); hash ^= (uint8_t)name[i]; }
@@ -147,9 +163,11 @@ static int path_cmp(const void *a, const void *b) { return strcmp(*(char *const 
 
 typedef struct { char rel[1024]; char host[1200]; uint64_t size; } NewFile;
 
-static void walk_new(const char *root, const char *rel, char **known, int nknown, NewFile **out, int *n, int *cap) {
+static void walk_new(const char *root, const char *rel, char **known, int nknown,
+                     char **seen, int nseen, NewFile **out, int *n, int *cap) {
     char dirp[1200];
-    snprintf(dirp, sizeof dirp, "%s/%s", root, rel);
+    if (rel[0]) snprintf(dirp, sizeof dirp, "%s/%s", root, rel);
+    else snprintf(dirp, sizeof dirp, "%s", root);
     DIR *d = opendir(dirp);
     if (!d) return;
     struct dirent *e;
@@ -161,9 +179,12 @@ static void walk_new(const char *root, const char *rel, char **known, int nknown
         snprintf(h2, sizeof h2, "%s/%s", root, r2);
         struct stat sb;
         if (stat(h2, &sb)) continue;
-        if (S_ISDIR(sb.st_mode)) { walk_new(root, r2, known, nknown, out, n, cap); continue; }
+        if (!rel[0] && !strcmp(e->d_name, CODE_MODS_DIR)) continue;  // (code mods' modules: runtime/codemods.c)
+        if (S_ISDIR(sb.st_mode)) { walk_new(root, r2, known, nknown, seen, nseen, out, n, cap); continue; }
+        if (!rel[0] && mods_is_ignored_top_file(e->d_name)) continue;
         const char *key = r2;
         if (bsearch(&key, known, nknown, sizeof *known, path_cmp)) continue;  // replaces an existing file
+        if (seen && nseen > 0 && bsearch(&key, seen, nseen, sizeof *seen, path_cmp)) continue;  // higher layer won
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *out = realloc(*out, sizeof **out * *cap); }
         strlcpy((*out)[*n].rel, r2, sizeof (*out)[*n].rel);
         strlcpy((*out)[*n].host, h2, sizeof (*out)[*n].host);
@@ -193,22 +214,117 @@ static int64_t dir_lookup(const uint8_t *dm, uint64_t dsz, const char *path) {
     return cur;
 }
 
+// The directory "a/b/c", with those of its path that are missing added at the end of the table (dm, room for them
+// included) and to the name hash buckets
+static uint32_t dir_add(uint8_t *dm, uint64_t *dsz, uint8_t *hash, uint64_t hsz, const char *path) {
+    uint32_t cur = 0;
+    for (size_t at = 0, len = strlen(path); at < len;) {
+        const char *tok = path + at, *slash = strchr(tok, '/');
+        uint32_t nl = slash ? (uint32_t)(slash - tok) : (uint32_t)(len - at);
+        at += nl + 1;
+        char sofar[1024];
+        snprintf(sofar, sizeof sofar, "%.*s", (int)(tok - path) + (int)nl, path);
+        int64_t have = dir_lookup(dm, *dsz, sofar);
+        if (have >= 0) { cur = (uint32_t)have; continue; }
+        uint32_t entry = (uint32_t)*dsz, none = 0xFFFFFFFFu, bucket = romfs_hash(cur, tok, nl) % (uint32_t)(hsz / 4);
+        uint8_t *e = dm + entry;
+        memcpy(e, &cur, 4);
+        memcpy(e + 4, dm + cur + 8, 4);  // its parent's first child becomes its sibling
+        memcpy(e + 8, &none, 4);
+        memcpy(e + 0xC, &none, 4);
+        memcpy(e + 0x10, hash + 4 * bucket, 4);
+        memcpy(e + 0x14, &nl, 4);
+        memcpy(e + 0x18, tok, nl);
+        memcpy(dm + cur + 8, &entry, 4);
+        memcpy(hash + 4 * bucket, &entry, 4);
+        *dsz += 0x18 + ((nl + 3) & ~3u);
+        cur = entry;
+    }
+    return cur;
+}
+
 static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz, uint64_t fsz) {
-    if (!overlay_dir()) return;
-    char root[1100];
-    snprintf(root, sizeof root, "%s/%s", overlay_dir(), R->ov_sub ? R->ov_sub : "");
+    int nlayers = mods_active_count();
+    if (nlayers <= 0) return;
     char **known = malloc(sizeof *known * R->rom_nfiles);
     for (int i = 0; i < R->rom_nfiles; i++) known[i] = R->rom_files[i].path;
     qsort(known, R->rom_nfiles, sizeof *known, path_cmp);
+
+    char sub[256];
+    sub[0] = '\0';
+    if (R->ov_sub && R->ov_sub[0]) {
+        const char *s = R->ov_sub;
+        while (*s == '/' || *s == '\\') s++;
+        strlcpy(sub, s, sizeof sub);
+        size_t sl = strlen(sub);
+        while (sl > 0 && (sub[sl - 1] == '/' || sub[sl - 1] == '\\')) sub[--sl] = '\0';
+    }
+
     NewFile *nf = NULL;
     int n = 0, cap = 0;
-    walk_new(root, "", known, R->rom_nfiles, &nf, &n, &cap);
+    for (int layer = 0; layer < nlayers; layer++) {
+        const char *dir = mods_active_dir(layer);
+        if (!dir || !*dir) continue;
+        char base[1100];
+        strlcpy(base, dir, sizeof base);
+        size_t bl = strlen(base);
+        while (bl > 1 && (base[bl - 1] == '/' || base[bl - 1] == '\\')) base[--bl] = '\0';
+
+        char root[1200];
+        if (sub[0]) snprintf(root, sizeof root, "%s/%s", base, sub);
+        else strlcpy(root, base, sizeof root);
+
+        char **seen = NULL;
+        int nseen = n;
+        if (nseen > 0) {
+            seen = malloc(sizeof *seen * nseen);
+            for (int k = 0; k < nseen; k++) seen[k] = nf[k].rel;
+            qsort(seen, nseen, sizeof *seen, path_cmp);
+        }
+
+        NewFile *layer_nf = NULL;
+        int ln = 0, lcap = 0;
+        walk_new(root, "", known, R->rom_nfiles, seen, nseen, &layer_nf, &ln, &lcap);
+        free(seen);
+
+        if (ln > 0) {
+            if (n + ln > cap) {
+                while (cap < n + ln) cap = cap ? cap * 2 : 64;
+                nf = realloc(nf, sizeof *nf * cap);
+            }
+            memcpy(nf + n, layer_nf, sizeof *nf * ln);
+            n += ln;
+        }
+        free(layer_nf);
+    }
+
     free(known);
-    if (!n) return;
+    if (!n) { free(nf); return; }
     R->rom_files = realloc(R->rom_files, sizeof(RomFile) * (R->rom_nfiles + n));
     uint64_t hoff = h[5], hsz = h[6];
-    uint8_t *dcopy = malloc(dsz), *hcopy = malloc(hsz), *head = malloc(0x50);
+    uint64_t ndsz = dsz, dir_room = 0;  // (a directory on the way to a new file: at most one per two letters of its path)
+    for (int i = 0; i < n; i++) {
+        char dirp[1024];
+        strlcpy(dirp, nf[i].rel, sizeof dirp);
+        char *slash = strrchr(dirp, '/');
+        if (!slash) continue;
+        *slash = 0;
+        if (dir_lookup(dmeta, dsz, dirp) < 0) dir_room += (strlen(dirp) / 2 + 1) * 0x18 + strlen(dirp) * 4 + 4;
+    }
+    uint8_t *dcopy = calloc(1, dsz + dir_room), *hcopy = malloc(hsz), *head = malloc(0x50), *dhash = NULL;
     memcpy(dcopy, dmeta, dsz);
+    if (dir_room) {
+        dhash = malloc(h[2]);
+        if (romfs_image_pread(R->img, dhash, h[2], h[1]) != (ssize_t)h[2]) return;
+        for (int i = 0; i < n; i++) {
+            char dirp[1024];
+            strlcpy(dirp, nf[i].rel, sizeof dirp);
+            char *slash = strrchr(dirp, '/');
+            if (!slash) continue;
+            *slash = 0;
+            dir_add(dcopy, &ndsz, dhash, h[2], dirp);
+        }
+    }
     if (romfs_image_pread(R->img, hcopy, hsz, hoff) != (ssize_t)hsz || romfs_image_pread(R->img, head, 0x50, 0) != 0x50)
         return;
     // the file-meta table to extend: the override-patched copy if there is one
@@ -226,6 +342,13 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     memcpy(meta, base_meta, fsz);
     free(tmp);
     if (!R->ov_end) R->ov_end = (romfs_image_size(R->img) + 0xF) & ~0xFull;
+    uint64_t dir_at = h[3];
+    if (ndsz > dsz) {
+        dir_at = R->ov_end;
+        if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+        R->ov[R->ov_n++] = (Overlay){dir_at, ndsz, NULL, -1, dcopy};
+        R->ov_end = (dir_at + ndsz + 0xF) & ~0xFull;
+    }
     uint64_t meta_at = R->ov_end;  // the new table first, then the new files' data
     uint64_t data_at = (meta_at + nsz + 0xF) & ~0xFull;
     uint32_t nb = (uint32_t)(hsz / 4);
@@ -237,8 +360,8 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
         char *slash = strrchr(dirp, '/');
         const char *name = slash ? slash + 1 : nf[i].rel;
         if (slash) *slash = 0; else dirp[0] = 0;
-        int64_t dir = dir_lookup(dcopy, dsz, dirp);
-        if (dir < 0) { LOG("[fs] overlay file %s: directory not in the game's RomFS, skipped\n", nf[i].rel); continue; }
+        int64_t dir = dir_lookup(dcopy, ndsz, dirp);
+        if (dir < 0) { LOG("[fs] overlay file %s: its directory couldn't be added, skipped\n", nf[i].rel); continue; }
         uint32_t nl = (uint32_t)strlen(name), d32 = (uint32_t)dir, entry = (uint32_t)o, child;
         memcpy(&child, dcopy + dir + 0xC, 4);  // dir's first file -> becomes our sibling
         uint64_t rel = data_at - R->rom_data_off, size = nf[i].size;
@@ -269,10 +392,14 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     uint64_t fmeta_off = meta_at, fmeta_size = o;
     memcpy(head + 7 * 8, &fmeta_off, 8);
     memcpy(head + 8 * 8, &fmeta_size, 8);
+    memcpy(head + 3 * 8, &dir_at, 8);
+    memcpy(head + 4 * 8, &ndsz, 8);
     R->patches[R->npatches++] = (Patch){0, 0x50, head};
-    R->patches[R->npatches++] = (Patch){h[3], dsz, dcopy};
+    if (dhash) R->patches[R->npatches++] = (Patch){h[1], h[2], dhash};
+    if (ndsz == dsz) R->patches[R->npatches++] = (Patch){h[3], dsz, dcopy};
     R->patches[R->npatches++] = (Patch){hoff, hsz, hcopy};
     LOG("[fs] overlay: %d new romfs files\n", added);
+    free(nf);
 }
 
 // The copy of the file-meta table that replacements patch (made on first use)
@@ -347,6 +474,106 @@ static bool bars_hybrid(uint8_t *own, size_t on, const uint8_t *vb, size_t vn) {
     return true;
 }
 
+static uint64_t loaded_size(const uint8_t head[8], uint64_t size);
+static void rstb_name(const char *path, char *out, size_t cap);
+
+// TitleBG_<lang>.pack embeds Voice/<vl>/NV_Custom_NoActor.bars (Champion power voices, #1007) and StaticVoicePack.ssarc.
+// Rebuild each non-chosen pack with the chosen voice folder's files while keeping its own SARC entry names.
+static int titlebg_voice_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz, const char *pre, size_t pl,
+                               RomFile **chosen, int nc) {
+    int patched = 0;
+    for (int i = 0; i < R->rom_nfiles; i++) {
+        const char *p = R->rom_files[i].path;
+        size_t pn = strlen(p);
+        if (strncmp(p, "Pack/TitleBG_", 13) || pn <= 5 || strcmp(p + pn - 5, ".pack")) continue;
+        size_t sz = R->rom_files[i].size;
+        if (sz < 0x20 || sz > (16u << 20)) continue;
+        uint8_t *pack = malloc(sz);
+        if (!pack) continue;
+        if (romfs_image_pread(R->img, pack, sz, R->rom_files[i].off) != (ssize_t)sz ||
+            memcmp(pack, "SARC", 4) || memcmp(pack + 6, "\xFF\xFE", 2)) {
+            free(pack);
+            continue;
+        }
+        int cnt = sarc_count(pack, sz);
+        uint32_t data_off = rd32(pack + 12);
+        if (cnt <= 0 || cnt > 64 || data_off < 0x20 + (uint32_t)cnt * 16 || data_off > sz) {
+            free(pack);
+            continue;
+        }
+        uint8_t *rep[64] = {0};
+        const uint8_t *src[64] = {0};
+        size_t src_sz[64] = {0};
+        bool any = false;
+        for (int k = 0; k < cnt; k++) {
+            const char *name = NULL;
+            if (!sarc_node(pack, sz, k, &name, &src[k], &src_sz[k])) { any = false; break; }
+            if (!name || strncmp(name, "Voice/", 6) || !strncmp(name, pre, pl) || !strchr(name + 6, '/')) continue;
+            RomFile key = {.path = (char *)name}, *kp = &key;
+            RomFile **hit = bsearch(&kp, chosen, nc, sizeof *chosen, by_name_after);
+            if (!hit) continue;
+            char host[1200];
+            struct stat sb;
+            bool ov = mods_find_file(R->ov_sub, (*hit)->path, host, sizeof host, NULL, 0) && !stat(host, &sb);
+            size_t vn = ov ? (size_t)sb.st_size : (*hit)->size;
+            uint8_t *buf = malloc(vn ? vn : 1);
+            bool got = false;
+            if (buf && ov) {
+                FILE *f = fopen(host, "rb");
+                got = f && fread(buf, 1, vn, f) == vn;
+                if (f) fclose(f);
+            } else if (buf) {
+                got = romfs_image_pread(R->img, buf, vn, (*hit)->off) == (ssize_t)vn;
+            }
+            if (got) {
+                rep[k] = buf;
+                src[k] = buf;
+                src_sz[k] = vn;
+                any = true;
+            } else {
+                free(buf);
+            }
+        }
+        if (!any) {
+            for (int k = 0; k < cnt; k++) free(rep[k]);
+            free(pack);
+            continue;
+        }
+        uint32_t s_off[64], e_off[64];
+        size_t out_sz = data_off;
+        for (int k = 0; k < cnt; k++) {
+            out_sz = (out_sz + 7) & ~7ull;
+            s_off[k] = (uint32_t)(out_sz - data_off);
+            e_off[k] = (uint32_t)(s_off[k] + src_sz[k]);
+            out_sz += src_sz[k];
+        }
+        uint8_t *out = calloc(1, out_sz);
+        if (out) {
+            memcpy(out, pack, data_off);
+            uint32_t total = (uint32_t)out_sz;
+            memcpy(out + 8, &total, 4);
+            for (int k = 0; k < cnt; k++) {
+                memcpy(out + 0x20 + k * 16 + 8, &s_off[k], 4);
+                memcpy(out + 0x20 + k * 16 + 12, &e_off[k], 4);
+                if (src_sz[k]) memcpy(out + data_off + s_off[k], src[k], src_sz[k]);
+            }
+            meta_copy(fmeta, foff, fsz);
+            uint64_t rel = R->ov_end - R->rom_data_off, size64 = out_sz;
+            memcpy(R->ov_meta + R->rom_files[i].meta + 8, &rel, 8);
+            memcpy(R->ov_meta + R->rom_files[i].meta + 0x10, &size64, 8);
+            if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+            R->ov[R->ov_n++] = (Overlay){R->ov_end, size64, NULL, -1, out};
+            R->ov_end = (R->ov_end + size64 + 0xF) & ~0xFull;
+            R->voice_packs = realloc(R->voice_packs, sizeof *R->voice_packs * (R->nvoice_packs + 1));
+            R->voice_packs[R->nvoice_packs++] = out;
+            patched++;
+        }
+        for (int k = 0; k < cnt; k++) free(rep[k]);
+        free(pack);
+    }
+    return patched;
+}
+
 // Voices in another language than the text (runtime/language.c): every Voice/<lang>/<path> but Common's takes the
 // data of the chosen folder's <path> when it has one (the .bars banks and the Stream_*/ dialogue streams). (The game reads its text language's folder or a fallback;
 // whichever it is, it gets the chosen voices.) Only the file-meta entries change: the data stays in the image, but
@@ -375,7 +602,7 @@ static void voice_redirect(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
         // A chosen-folder file the overlay folder replaces (a voice mod) is the one that plays: its host file
         char host[1200];
         struct stat sb;
-        bool ov = overlay_file((*hit)->path, host, sizeof host) && !stat(host, &sb);
+        bool ov = mods_find_file(R->ov_sub, (*hit)->path, host, sizeof host, NULL, 0) && !stat(host, &sb);
         nov += ov;
         size_t pn = strlen(p), on = R->rom_files[i].size, vn = ov ? (size_t)sb.st_size : (*hit)->size;
         if (pn > 5 && !strcmp(p + pn - 5, ".bars") && on < (1u << 20) && vn < (1u << 20)) {
@@ -405,12 +632,22 @@ static void voice_redirect(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
             memcpy(meta + R->rom_files[i].meta + 8, &rel, 8);
             memcpy(meta + R->rom_files[i].meta + 0x10, &size, 8);
         } else memcpy(meta + R->rom_files[i].meta + 8, fmeta + (*hit)->meta + 8, 16);  // (data offset, size)
-        if (vn > R->rom_files[i].size) {
+        uint64_t own_loaded = on, new_loaded = vn;
+        if (pn > 6 && !strcmp(p + pn - 6, ".ssarc") && on >= 8 && vn >= 8) {
+            uint8_t h1[8], h2[8];
+            if (romfs_image_pread(R->img, h1, 8, R->rom_files[i].off) == 8) own_loaded = loaded_size(h1, on);
+            if (ov) {
+                FILE *f = fopen(host, "rb");
+                if (f) { if (fread(h2, 1, 8, f) == 8) new_loaded = loaded_size(h2, vn); fclose(f); }
+            } else if (romfs_image_pread(R->img, h2, 8, (*hit)->off) == 8) new_loaded = loaded_size(h2, vn);
+        }
+        if (new_loaded > own_loaded) {
             R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
-            R->grown[R->ngrown++] = (GrownFile){p, vn - R->rom_files[i].size};
+            R->grown[R->ngrown++] = (GrownFile){p, new_loaded - own_loaded};
         }
         n++;
     }
+    int np = titlebg_voice_patch(fmeta, foff, fsz, pre, pl, chosen, nc);
     free(chosen), free(ov_at);
     if (nh) {  // the banks, one after another past the end of the image
         uint8_t *meta = meta_copy(fmeta, foff, fsz);
@@ -430,8 +667,8 @@ static void voice_redirect(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
         R->ov_end = (R->ov_end + total + 0xF) & ~0xFull;
     }
     free(hy);
-    LOG("[fs] voices: %d files play %s's voices (%d banks keep the text's subtitle markers, %d from the overlay folder)\n",
-        n, vf, nh, nov);
+    LOG("[fs] voices: %d files play %s's voices (%d banks keep the text's subtitle markers, %d from the overlay folder, %d TitleBG packs)\n",
+        n, vf, nh, nov, np);
 }
 
 // The game sets aside memory for a resource by its path's entry in System/Resource/ResourceSizeTable (the RSTB: the
@@ -697,7 +934,9 @@ static void inventory_layout_from_overlay(const char *host) {
 // its alignment) and the pack is served from memory; the archive's ResourceSizeTable entry grows with it.
 // SAVAGEWIND_NO_HUD_LETTERS=1: the game's letters.
 
-#define HUD_ICON_SCALE 1.5f
+// (the size each dim icon is drawn at, from the letter's: at 1.5 the wide keys, Space and Shift, reached into the lit
+// button's circle, #1799)
+#define HUD_ICON_SCALE 1.25f
 
 // One layout (FLYT, little-endian, a single font), patched into out (room for n + 64 bytes); returns its size or 0
 static size_t hud_letters_flyt(const uint8_t *b, size_t n, uint8_t *out, int which, const int pos[4], int *panes) {
@@ -708,10 +947,27 @@ static size_t hud_letters_flyt(const uint8_t *b, size_t n, uint8_t *out, int whi
     size_t hs = b[6] | b[7] << 8, o = hs, w = hs;
     if (hs > n) return 0;
     memcpy(out, b, hs);
-    bool fonts = false, seen_capture = false;
+    bool fonts = false;
     bool reorder = pos && (pos[0] != 0 || pos[1] != 1 || pos[2] != 2 || pos[3] != 3);
     int act = reorder && which >= 0 && which < 4 ? pos[which] : which;
     bool west = act == 3;
+    // The pane tree (pas1 / pae1 open and close the last pane's children): the open panes' names and positions as
+    // written, and where the layout's own button (N_Btn) was. A flash (P_CaptureUse) keeps its place by its button: under
+    // the button it moves with it, from N_Attention_00 under it (PaDoCommandY_00) or from the layout (PaDoCommandA_00)
+    // it is placed from where the button goes. Written as the button's place plus 60, the ones under the button were
+    // moved twice: with A at the bottom its dark backing showed under the prompt and Y's Flurry Rush flash sat off its
+    // label (#1390).
+    struct { char name[25]; float xy[2]; } tree[16];
+    int depth = 0;
+    char last_name[25] = "";
+    float last_xy[2] = {0, 0}, btn0[2] = {0, 0};
+    for (size_t q = hs; q + 84 <= n;) {
+        uint32_t qs;
+        memcpy(&qs, b + q + 4, 4);
+        if (qs < 8 || q + qs > n) break;
+        if (!memcmp(b + q, "pan1", 4) && !strncmp((const char *)b + q + 12, "N_Btn", 5)) memcpy(btn0, b + q + 44, 8);
+        q += qs;
+    }
     while (o + 8 <= n) {
         uint32_t sz;
         memcpy(&sz, b + o + 4, 4);
@@ -738,6 +994,12 @@ static size_t hud_letters_flyt(const uint8_t *b, size_t n, uint8_t *out, int whi
             continue;
         }
         memcpy(sec, b + o, sz);
+        if (!memcmp(sec, "pas1", 4)) {
+            if (depth < 16) memcpy(tree[depth].name, last_name, sizeof last_name), memcpy(tree[depth].xy, last_xy, 8);
+            depth++;
+        } else if (!memcmp(sec, "pae1", 4) && depth > 0) {
+            depth--;
+        }
         if (reorder && !memcmp(sec, "txl1", 4)) {
             for (uint32_t j = 12; j + 18 <= sz; j++)
                 if (!memcmp(sec + j, "Nt_KeyBtnSubBase", 16))
@@ -751,7 +1013,7 @@ static size_t hud_letters_flyt(const uint8_t *b, size_t n, uint8_t *out, int whi
                 if (k && *k) {
                     int btn = (int)(k - "ABXY");
                     sec[0x5A] = 1, sec[0x5B] = 0;  // (the font: the second)
-                    uint16_t c = (uint16_t)(0xE040 + btn);
+                    uint16_t c = (uint16_t)glyphs_letter_code(btn);
                     memcpy(sec + toff, &c, 2);
                     float fs[2];  // the font size: an icon fills less of its cell than a letter
                     memcpy(fs, sec + 0x70, 8);
@@ -780,13 +1042,18 @@ static size_t hud_letters_flyt(const uint8_t *b, size_t n, uint8_t *out, int whi
                 memcpy(sec + 44, &wx, 4);
                 memcpy(sec + 68, &wsx, 4);
             } else if (!strncmp(name, "T_Guide", 7) && sz >= 96) {
+                // A label left of its button (the west one, as in PaDoCommandY_00) hangs from its right end: the pane's
+                // origin (pan1 +9) and the text's position in its box (txt1 +0x5C) are right (2), else left (1); the
+                // alignment (+0x5D) stays the layout's own. Writing the alignment instead (2 is centred) and a user-data
+                // byte for the origin left a west label centred on the button, over its letters (#1055).
+                uint8_t at = west ? 2 : 1;
                 if (strstr(name, "_01")) {
                     float gx = west ? -23.0f : 21.0f;
-                    sec[40] = west ? 2 : 1, sec[93] = west ? 2 : 1;
+                    sec[9] = at, sec[92] = at;
                     memcpy(sec + 44, &gx, 4);
                 } else if (strstr(name, "_00")) {
                     float gx[2] = {west ? 37.0f : -39.0f, 0.0f};
-                    sec[40] = west ? 2 : 1, sec[93] = west ? 2 : 1;
+                    sec[9] = at, sec[92] = at;
                     memcpy(sec + 44, gx, 8);
                 }
             } else if (!strncmp(name, "Nt_KeyTex", 9) && strstr(name, "_01")) {
@@ -795,14 +1062,25 @@ static size_t hud_letters_flyt(const uint8_t *b, size_t n, uint8_t *out, int whi
             } else if (!strncmp(name, "N_Capture", 9)) {
                 float cx[2] = {k_act_xy[act][0] + (west ? -60.0f : 60.0f), k_act_xy[act][1]};
                 memcpy(sec + 44, cx, 8);
-                seen_capture = true;
             } else if (!strncmp(name, "P_CaptureUse", 12)) {
-                float px[2] = {
-                    (seen_capture ? k_act_xy[act][0] : 0.0f) + (west ? -60.0f : 60.0f),
-                    seen_capture ? k_act_xy[act][1] : 0.0f,
-                };
+                int top = depth < 16 ? depth : 16, btn_at = -1;
+                for (int d = 0; d < top; d++)
+                    if (!strncmp(tree[d].name, "N_Btn", 5)) btn_at = d;
+                float up[2] = {0, 0}, xy[2];  // (the panes between the button, or the layout, and this one)
+                for (int d = btn_at + 1; d < top; d++) up[0] += tree[d].xy[0], up[1] += tree[d].xy[1];
+                memcpy(xy, sec + 44, 8);
+                float rel[2] = {xy[0] + up[0], xy[1] + up[1]};  // (from its button, as the game lays it out)
+                if (btn_at < 0) rel[0] -= btn0[0], rel[1] -= btn0[1];
+                float want[2] = {west ? -fabsf(rel[0]) : fabsf(rel[0]), rel[1]};
+                if (btn_at < 0) want[0] += k_act_xy[act][0], want[1] += k_act_xy[act][1];
+                float px[2] = {want[0] - up[0], want[1] - up[1]};
                 memcpy(sec + 44, px, 8);
             }
+        }
+        if (sz >= 84 && (!memcmp(sec, "pan1", 4) || !memcmp(sec, "pic1", 4) || !memcmp(sec, "wnd1", 4) ||
+                         !memcmp(sec, "txt1", 4) || !memcmp(sec, "prt1", 4) || !memcmp(sec, "bnd1", 4))) {
+            memcpy(last_name, sec + 12, 24), last_name[24] = 0;
+            memcpy(last_xy, sec + 44, 8);
         }
         w += sz;
         o += sz;
@@ -870,6 +1148,7 @@ static void menu_tex_scan(void) {
 // (runtime/nvn/text_upscale.c). External_00 is left out: glyphs.c redraws those, and Ancient_00's sheet is too small.
 static void text_sheets_scan(void) {
     static const char *const fonts[] = {"Normal_00.bffnt", "NormalS_00.bffnt", "Caption_00.bffnt", "Special_00.bffnt"};
+    static const int kinds[] = {TEXT_FONT_NORMAL, TEXT_FONT_OUTLINE, TEXT_FONT_CAPTION, TEXT_FONT_OTHER};
     static bool done;
     if (done || !g_settings.sharper_text || R != &images[0]) return;
     done = true;
@@ -892,7 +1171,14 @@ static void text_sheets_scan(void) {
                     uint64_t bytes = (uint64_t)w * h / (format == 8 ? 1 : 2);  // (8: R8, 12: BC4)
                     for (uint32_t a = off; a + 0x10 + bytes <= n && a < off + 0x2000; a += 4)
                         if (!memcmp(f + a, "BRTD", 4)) {
-                            text_sheet_add(f + a + 0x10, bytes);
+                            // (its cells: f[p + 8], f[p + 9] in size; cols and rows at p + 20, p + 22)
+                            TextSheetInfo *info = calloc(1, sizeof *info);
+                            if (info) {
+                                *info = (TextSheetInfo){kinds[i], f[p + 8], f[p + 9], *(const uint16_t *)(f + p + 20),
+                                                        *(const uint16_t *)(f + p + 22)};
+                                snprintf(info->name, sizeof info->name, "%.20s/%s", path + 5, fonts[i]);
+                            }
+                            text_sheet_add(f + a + 0x10, bytes, info);
                             break;
                         }
                     break;
@@ -907,6 +1193,308 @@ static void text_sheets_scan(void) {
     LOG("[fs] sharper text: %d font sheets found\n", text_sheet_count());
 }
 
+// The title screen's footer, Layout/Title.sblarc in Pack/Title.pack: a line for the mods, "Mods installed N" (the mods this
+// run loaded, runtime/mods.c), under "DLC Ver.3.0" and above the copyright. Title_00.bflyt gets T_Mods_00, a copy of
+// T_AoCVersion_00 (its font, colour, size and right edge) shown where that line was (y -303), and the DLC line moves up a
+// line (-283). Title_00_VerType.bflan, which puts the version line above the DLC line when there is DLC, puts it a line
+// higher too (-283 without DLC, -263 with it). The archive grows by the new pane: its ResourceSizeTable entry grows too.
+//
+// The same pass adds the title menu's Achievements button (PR #236, by byluki). The menu has seven button parts,
+// Pa_SaveFile_00..05 and Pa_SaveFileHardMode_00, all in use with the downloadable content; an eighth, Pa_SaveFile_06 (a
+// copy of Pa_SaveFile_05, 40 down), reads Achievements in the menu language: its three text boxes hold it, as the game
+// sets the texts of the seven it knows only. The game makes its button like the others' (runtime/ui/game_options.mm
+// puts it above Options and has it open the Achievements page). ach: its text (UTF-16), NULL or SAVAGEWIND_NO_TITLE_ACH:
+// none.
+#define TITLE_FOOTER_UP 20.0f  // (the footer's line height: the version line's own step in Title_00_VerType)
+#define TITLE_ACH_PART "Pa_SaveFile_06"
+
+// The Achievements part: a copy of Pa_SaveFile_05's prt1 section s (sz bytes) at c, its texts ach (an UTF-16 units).
+// False if the part isn't as expected (c is left to be written over).
+static bool title_ach_part(const uint8_t *s, uint32_t sz, uint8_t *c, const uint16_t *ach, int an) {
+    memcpy(c, s, sz);
+    memset(c + 0xC, 0, 24);
+    memcpy(c + 0xC, TITLE_ACH_PART, sizeof TITLE_ACH_PART - 1);
+    float y;
+    memcpy(&y, c + 0x30, 4);
+    y -= 40;
+    memcpy(c + 0x30, &y, 4);
+    int added = 0;  // (its text boxes: property overrides, txt1 sections in the part, each with its text at [+0x64], a
+                    //  buffer of [+0x54] bytes, [+0x56] in use)
+    for (uint32_t t = 0x60; t + 0x68 <= sz; t++) {
+        if (memcmp(c + t, "txt1", 4)) continue;
+        uint32_t tsz, toff;
+        memcpy(&tsz, c + t + 4, 4);
+        memcpy(&toff, c + t + 0x64, 4);
+        uint16_t cap = c[t + 0x54] | c[t + 0x55] << 8;
+        if (t + tsz > sz || toff + cap > tsz || cap < 4) return false;
+        int m = an < cap / 2 - 1 ? an : cap / 2 - 1;
+        memset(c + t + toff, 0, cap);
+        memcpy(c + t + toff, ach, (size_t)m * 2);
+        uint16_t used = (uint16_t)((m + 1) * 2);
+        memcpy(c + t + 0x56, &used, 2);
+        added++;
+        t += tsz - 1;
+    }
+    return added == 3;
+}
+
+static size_t title_flyt(const uint8_t *b, size_t n, uint8_t *out, size_t cap, const char *text, const uint16_t *ach,
+                         int an, bool *ach_added) {
+    if (n < 0x14 || memcmp(b, "FLYT", 4) || b[4] != 0xFF || b[5] != 0xFE) return 0;
+    uint16_t hs, ns;
+    memcpy(&hs, b + 6, 2), memcpy(&ns, b + 0x10, 2);
+    const uint8_t *tmpl = NULL;
+    size_t at = hs, o = hs;
+    bool after_tw = false, inserted = false;
+    int added = 1;  // (sections: the mods line, and the Achievements part)
+    *ach_added = false;
+    memcpy(out, b, hs);
+    for (int i = 0; i < ns; i++) {
+        uint32_t sz;
+        if (o + 8 > n) return 0;
+        memcpy(&sz, b + o + 4, 4);
+        if (sz < 8 || o + sz > n || at + sz + 0x100 > cap) return 0;
+        const uint8_t *s = b + o;
+        if (!memcmp(s, "pae1", 4) && after_tw && tmpl && !inserted) {  // (the new pane: before the group's end)
+            size_t len = strlen(text), tb = len * 2 + 2, ns2 = 0xA8 + ((tb + 3) & ~(size_t)3);
+            uint8_t *p = out + at;
+            memcpy(p, tmpl, 0xA8);
+            uint32_t s32 = (uint32_t)ns2, zero = 0;
+            uint16_t t16 = (uint16_t)tb;
+            float y = -303.0f;
+            memcpy(p + 4, &s32, 4);
+            p[8] |= 1;  // (shown: the DLC line's starts hidden, the animation shows it)
+            memset(p + 0xC, 0, 24);
+            memcpy(p + 0xC, "T_Mods_00", 9);
+            memcpy(p + 0x30, &y, 4);
+            memcpy(p + 0x54, &t16, 2), memcpy(p + 0x56, &t16, 2);
+            memcpy(p + 0x80, &zero, 4);  // (no text ID: the text is this one)
+            memset(p + 0xA8, 0, ns2 - 0xA8);
+            for (size_t k = 0; k < len; k++) p[0xA8 + 2 * k] = (uint8_t)text[k];
+            at += ns2;
+            inserted = true;
+        }
+        memcpy(out + at, s, sz);
+        if (ach && !*ach_added && !memcmp(s, "prt1", 4) && sz >= 0x2c0 && !strncmp((const char *)s + 0xC, "Pa_SaveFile_05", 24) &&
+            at + 2 * (size_t)sz + 0x100 <= cap && title_ach_part(s, sz, out + at + sz, ach, an)) {
+            at += sz;
+            *ach_added = true, added++;
+        }
+        if (!memcmp(s, "txt1", 4) && sz >= 0xA8) {
+            char name[25] = {0};
+            memcpy(name, s + 0xC, 24);
+            if (!strcmp(name, "T_AoCVersion_00") || !strcmp(name, "T_AoCVersion_00_TW")) {
+                float y;
+                memcpy(&y, s + 0x30, 4);
+                y += TITLE_FOOTER_UP;
+                memcpy(out + at + 0x30, &y, 4);
+                if (!strcmp(name, "T_AoCVersion_00")) tmpl = s;
+                else after_tw = true;
+            }
+        }
+        at += sz, o += sz;
+    }
+    if (!inserted) return 0;
+    uint32_t total = (uint32_t)at;
+    uint16_t ns3 = (uint16_t)(ns + added);
+    memcpy(out + 0xC, &total, 4);
+    memcpy(out + 0x10, &ns3, 2);
+    return at;
+}
+
+static bool title_flan(uint8_t *b, size_t n) {  // the version line's two places, a line higher (in place)
+    float from[2] = {-283.0f, -303.0f}, to[2] = {-283.0f + TITLE_FOOTER_UP, -303.0f + TITLE_FOOTER_UP};
+    for (int k = 0; k < 2; k++) {  // (-283 first: -303 becomes -283)
+        uint8_t *hit = NULL;
+        int count = 0;
+        for (size_t i = 0; i + 4 <= n; i += 4)
+            if (!memcmp(b + i, &from[k], 4)) hit = b + i, count++;
+        if (count != 1) return false;
+        memcpy(hit, &to[k], 4);
+    }
+    return true;
+}
+
+static void title_footer_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
+    static const char pack_path[] = "Pack/Title.pack";
+    int k = 0;
+    while (k < R->rom_nfiles && strcmp(R->rom_files[k].path, pack_path)) k++;
+    char host[1200];
+    if (k == R->rom_nfiles || getenv("SAVAGEWIND_NO_TITLE_FOOTER")) return;
+    if (mods_find_file(R->ov_sub, pack_path, host, sizeof host, NULL, 0)) {
+        LOG("[fs] title footer: a mod replaces %s, left as it is\n", pack_path);
+        return;
+    }
+    char text[48];
+    snprintf(text, sizeof text, "Mods installed %d", mods_session_mod_count());
+    uint16_t ach[16];
+    int ach_n = 0;
+    if (g_settings.achievements && !getenv("SAVAGEWIND_NO_TITLE_ACH")) {  // (none while they are off; UTF-8 to UTF-16: the Basic Multilingual Plane)
+        extern const char *rt_tr(const char *en);  // (runtime/ui/game_options.mm)
+        for (const unsigned char *q = (const unsigned char *)rt_tr("Achievements"); *q && ach_n < 16;) {
+            uint32_t ch = *q++;
+            int more = ch >= 0xE0 ? 2 : ch >= 0xC0 ? 1 : 0;
+            if (more) ch &= more == 2 ? 0x0F : 0x1F;
+            for (; more && (*q & 0xC0) == 0x80; more--) ch = ch << 6 | (*q++ & 0x3F);
+            ach[ach_n++] = (uint16_t)ch;
+        }
+    }
+    bool ach_added = false;
+    size_t pn = R->rom_files[k].size, an = 0, zn = 0, nn = 0;
+    uint8_t *pack = malloc(pn), *arc = NULL, *arc2 = NULL, *z2 = NULL;
+    uint32_t pdoff, ps, pe, adoff, ls, le, ms, me;
+    int node = -1, li = -1, mi = -1;
+    const char *why = NULL;
+    if (romfs_image_pread(R->img, pack, pn, R->rom_files[k].off) == (ssize_t)pn)
+        node = sarc_find(pack, pn, "Layout/Title.sblarc", &pdoff, &ps, &pe);
+    if (node >= 0) arc = yaz0_unpack(pack + pdoff + ps, pe - ps, &an);
+    if (arc) {
+        li = sarc_find(arc, an, "blyt/Title_00.bflyt", &adoff, &ls, &le);
+        mi = sarc_find(arc, an, "anim/Title_00_VerType.bflan", &adoff, &ms, &me);
+    }
+    if (node < 0 || !arc) why = "no Layout/Title.sblarc";
+    else if (li < 0 || mi < 0) why = "its layout or animation not found";
+    if (!why) {
+        size_t cap = an + 0x80 + 2 * (le - ls) + 0x400;  // (the archive, then the layout again with the new panes)
+        arc2 = calloc(1, cap);
+        memcpy(arc2, arc, an);
+        nn = (an + 0x7F) & ~(size_t)0x7F;  // (the new layout at the end, as the archive aligns its files)
+        size_t ln = title_flyt(arc + adoff + ls, le - ls, arc2 + nn, cap - nn, text, ach_n ? ach : NULL, ach_n, &ach_added);
+        if (!ln) why = "the layout isn't as expected";
+        else if (!title_flan(arc2 + adoff + ms, me - ms)) why = "the animation isn't as expected";
+        else {
+            uint32_t s = (uint32_t)(nn - adoff), e = (uint32_t)(nn - adoff + ln), total = (uint32_t)(nn + ln);
+            memcpy(arc2 + 0x20 + li * 16 + 8, &s, 4);
+            memcpy(arc2 + 0x20 + li * 16 + 12, &e, 4);
+            nn += ln;
+            memcpy(arc2 + 8, &total, 4);
+        }
+    }
+    if (why) {
+        LOG("[fs] title footer: %s, left as it is\n", why);
+        free(pack), free(arc), free(arc2);
+        return;
+    }
+    z2 = yaz0_pack(arc2, nn, pack + pdoff + ps, &zn);
+    uint64_t old = pe - ps, delta = zn > old ? (zn - old + 0x1FFF) & ~0x1FFFull : 0;
+    size_t qn = pn + delta;
+    free(R->title_pack);
+    R->title_pack = calloc(1, qn);
+    memcpy(R->title_pack, pack, pdoff + ps);
+    memcpy(R->title_pack + pdoff + ps, z2, zn);
+    memcpy(R->title_pack + pdoff + pe + delta, pack + pdoff + pe, pn - pdoff - pe);
+    uint32_t cnt = pack[0x1A] | pack[0x1B] << 8, ne = (uint32_t)(ps + zn), q32 = (uint32_t)qn;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t s, e;
+        memcpy(&s, R->title_pack + 0x20 + i * 16 + 8, 4);
+        memcpy(&e, R->title_pack + 0x20 + i * 16 + 12, 4);
+        if (i == (uint32_t)node) { memcpy(R->title_pack + 0x20 + i * 16 + 12, &ne, 4); continue; }
+        if (s >= pe) s += (uint32_t)delta, e += (uint32_t)delta;
+        memcpy(R->title_pack + 0x20 + i * 16 + 8, &s, 4);
+        memcpy(R->title_pack + 0x20 + i * 16 + 12, &e, 4);
+    }
+    memcpy(R->title_pack + 8, &q32, 4);
+    free(pack), free(arc), free(arc2), free(z2);
+    meta_copy(fmeta, foff, fsz);
+    uint64_t rel = R->ov_end - R->rom_data_off, size = qn;
+    memcpy(R->ov_meta + R->rom_files[k].meta + 8, &rel, 8);
+    memcpy(R->ov_meta + R->rom_files[k].meta + 0x10, &size, 8);
+    if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+    R->ov[R->ov_n++] = (Overlay){R->ov_end, size, NULL, -1, R->title_pack};
+    R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
+    R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+    R->grown[R->ngrown++] = (GrownFile){"Layout/Title.blarc", nn - an};
+    if (delta) {  // (the pack too, when a mod's ResourceSizeTable has an entry for it)
+        R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+        R->grown[R->ngrown++] = (GrownFile){pack_path, delta};
+    }
+    LOG("[fs] title footer: \"%s\" under the DLC line%s (archive %zu -> %zu bytes)\n", text,
+        ach_added ? ", Achievements button (" TITLE_ACH_PART ")" : ach_n ? ", no Achievements button (Pa_SaveFile_05 not as expected)" : "",
+        an, nn);
+}
+
+// A button pack made for the Wii U (Home > Better controllers: Proofeek's Ultimate Xbox / PS5 UI) brings its
+// controller's drawing for the Controls page as the Wii U's page: PaAllControllerTips_00 (the GamePad's), with its own
+// pictures (GamePadIllust_00/01) and the lines drawn to them. The Switch game shows PaAllControllerTipsNN_00, which the
+// pack leaves as the game's: its drawing never showed, and the device's drawing (hw_illust.c) came with the Switch's
+// lines, which the pack's own Bootup.pack keeps from being moved. The NN page becomes the pack's Wii U page (its
+// titles in every language, the animations the NN page's), at the end of the archive as the HUD letters' layouts, the
+// archive recompressed into the mod's Bootup.pack, served from memory. Returns true when it did.
+static bool controls_page_from_pack(const char *host, int k, const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
+    FILE *f = fopen(host, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long fl = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fl < 0x20 || fl > 128l * 1024 * 1024) { fclose(f); return false; }
+    size_t pn = (size_t)fl, an = 0, nn = 0, zn = 0;
+    uint8_t *pack = malloc(pn), *arc = NULL, *arc2 = NULL, *z2 = NULL;
+    bool got = pack && fread(pack, 1, pn, f) == pn;
+    fclose(f);
+    uint32_t pdoff, ps, pe, adoff, s0, e0;
+    int node = got ? sarc_find(pack, pn, "Layout/Common.sblarc", &pdoff, &ps, &pe) : -1;
+    if (node >= 0) arc = yaz0_unpack(pack + pdoff + ps, pe - ps, &an);
+    if (!arc || sarc_find(arc, an, "blyt/PaAllControllerTips_00.bflyt", &adoff, &s0, &e0) < 0) {
+        free(pack), free(arc);
+        return false;
+    }
+    uint32_t ns, ne0;
+    int li = sarc_find(arc, an, "blyt/PaAllControllerTipsNN_00.bflyt", &adoff, &ns, &ne0);
+    const uint8_t *wu = arc + adoff + s0;
+    size_t at = (an + 0x7F) & ~(size_t)0x7F, ln = e0 - s0;
+    if (li < 0 || ln < 0x14 || memcmp(wu, "FLYT", 4) || wu[4] != 0xFF || wu[5] != 0xFE) {
+        LOG("[fs] Controls page: the button pack's Wii U page isn't as expected, the Switch's stays\n");
+        free(pack), free(arc);
+        return false;
+    }
+    arc2 = malloc(at + ln);
+    memcpy(arc2, arc, an);
+    memset(arc2 + an, 0, at - an);
+    memcpy(arc2 + at, wu, ln);
+    nn = at + ln;
+    uint32_t s = (uint32_t)(at - adoff), e = (uint32_t)(nn - adoff);
+    memcpy(arc2 + 0x20 + li * 16 + 8, &s, 4);
+    memcpy(arc2 + 0x20 + li * 16 + 12, &e, 4);
+    uint32_t total = (uint32_t)nn;
+    memcpy(arc2 + 8, &total, 4);
+    z2 = yaz0_pack(arc2, nn, pack + pdoff + ps, &zn);
+    uint64_t old = pe - ps, delta = zn > old ? (zn - old + 0x1FFF) & ~0x1FFFull : 0;
+    size_t qn = pn + delta;
+    free(R->hud_pack);
+    R->hud_pack = calloc(1, qn);
+    R->hud_pack_size = qn;
+    memcpy(R->hud_pack, pack, pdoff + ps);
+    memcpy(R->hud_pack + pdoff + ps, z2, zn);
+    memcpy(R->hud_pack + pdoff + pe + delta, pack + pdoff + pe, pn - pdoff - pe);
+    uint32_t cnt = pack[0x1A] | pack[0x1B] << 8, ne = (uint32_t)(ps + zn), q32 = (uint32_t)qn;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t s, e;
+        memcpy(&s, R->hud_pack + 0x20 + i * 16 + 8, 4);
+        memcpy(&e, R->hud_pack + 0x20 + i * 16 + 12, 4);
+        if (i == (uint32_t)node) { memcpy(R->hud_pack + 0x20 + i * 16 + 12, &ne, 4); continue; }
+        if (s >= pe) s += (uint32_t)delta, e += (uint32_t)delta;
+        memcpy(R->hud_pack + 0x20 + i * 16 + 8, &s, 4);
+        memcpy(R->hud_pack + 0x20 + i * 16 + 12, &e, 4);
+    }
+    memcpy(R->hud_pack + 8, &q32, 4);
+    free(pack), free(arc), free(arc2), free(z2);
+    meta_copy(fmeta, foff, fsz);
+    uint64_t rel = R->ov_end - R->rom_data_off, size = qn;
+    memcpy(R->ov_meta + R->rom_files[k].meta + 8, &rel, 8);
+    memcpy(R->ov_meta + R->rom_files[k].meta + 0x10, &size, 8);
+    if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+    R->ov[R->ov_n++] = (Overlay){R->ov_end, size, NULL, -1, R->hud_pack};
+    R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
+    R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+    R->grown[R->ngrown++] = (GrownFile){"Layout/Common.blarc", nn - an};
+    if (delta) {  // (the pack too: a mod's ResourceSizeTable holds its Bootup.pack to its size)
+        R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+        R->grown[R->ngrown++] = (GrownFile){"Pack/Bootup.pack", delta};
+    }
+    LOG("[fs] Controls page: the button pack's own drawing and lines (its Wii U page, archive %zu -> %zu bytes)\n", an, nn);
+    return true;
+}
+
 static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
     static const char pack_path[] = "Pack/Bootup.pack";
     static const char *const layouts[] = {"blyt/PaDoCommandA_00.bflyt", "blyt/PaDoCommandB_00.bflyt",
@@ -915,8 +1503,9 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
     while (k < R->rom_nfiles && strcmp(R->rom_files[k].path, pack_path)) k++;
     char host[1200];
     if (k == R->rom_nfiles) return;
-    if (overlay_file(pack_path, host, sizeof host)) {
+    if (mods_find_file(R->ov_sub, pack_path, host, sizeof host, NULL, 0)) {
         if (R == &images[0]) inventory_layout_from_overlay(host);
+        if (R == &images[0]) controls_page_from_pack(host, k, fmeta, foff, fsz);
         return;
     }
     uint64_t t0 = plat_now_ns();
@@ -954,11 +1543,12 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
     if (arc && !why) {  // the Controls page's lines and the tips' marks to the device's buttons (runtime/nvn/hw_illust.c)
         static const char *const lay[] = {"blyt/PaAllControllerTipsNN_00.bflyt", "blyt/PaMessageTipsDrcImageNN_00.bflyt"};
         int dev = glyphs_console();
-        for (int i = 0; i < 2 && dev >= 0; i++) {  // (HW_LAYOUT_CONTROLS, _TIPS)
+        for (int i = dev >= 0 ? 0 : 1; i < 2; i++) {  // (HW_LAYOUT_CONTROLS, _TIPS; the Switch's: the tips' face marks)
             int li = sarc_find(arc, an, lay[i], &adoff, &as, &ae);
-            int moved = li >= 0 ? hw_illust_layout(dev, i, arc2 + adoff + as, ae - as) : 0;
-            LOG("[fs] %s: %d panes moved to device %d's buttons%s\n", i ? "Tips" : "Controls page", moved, dev,
-                moved ? "" : " (layout not as expected)");
+            int moved = li >= 0 ? hw_illust_layout(dev, i, arc2 + adoff + as, ae - as, pos) : 0;
+            if (dev >= 0 || moved)
+                LOG("[fs] %s: %d panes moved to device %d's buttons%s\n", i ? "Tips" : "Controls page", moved, dev,
+                    moved ? "" : " (layout not as expected)");
         }
     }
     if (why) {
@@ -999,8 +1589,105 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
     R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
     R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
     R->grown[R->ngrown++] = (GrownFile){"Layout/Common.blarc", nn - an};
+    if (delta) {  // (the pack too: a mod's ResourceSizeTable holds its Bootup.pack to its size, and the pack no longer fit)
+        R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+        R->grown[R->ngrown++] = (GrownFile){"Pack/Bootup.pack", delta};
+    }
+    glyphs_hud_positions_built(pos);
     LOG("[fs] HUD letters: %d button letters use the icon font (archive %zu -> %zu bytes, pack +%llu KB, %.0f ms)\n",
         panes, (size_t)old, zn, (unsigned long long)(delta >> 10), (plat_now_ns() - t0) / 1e6);
+}
+
+// The HUD diamond's letters are spare cells of the icon font (glyphs_letter_code): the power button, an arrow and two
+// empty squares, narrower than a letter or with no advance at all, so the letters drawn into them came out clipped and
+// off centre. Each font archive (Font/Font_*.sbfarc, Yaz0 over SARC) with External_00.bffnt gets those cells' widths
+// (CWDH: left, glyph width, advance) set to the letters'; same size unpacked, so the ResourceSizeTable stays.
+// A mod's own External_00 (a button pack, Home > Better controllers): glyphs.c learns its sheet so that its icons follow
+// the bindings too
+static void font_pack_note(const char *host) {
+    FILE *fp = fopen(host, "rb");
+    if (!fp) return;
+    uint8_t *z = NULL, *arc = NULL;
+    size_t zn = 0, an = 0;
+    if (!fseek(fp, 0, SEEK_END)) {
+        long n = ftell(fp);
+        if (n > 16 && n < (64l << 20) && !fseek(fp, 0, SEEK_SET) && (z = malloc((size_t)n)) && fread(z, 1, (size_t)n, fp) == (size_t)n)
+            zn = (size_t)n;
+    }
+    fclose(fp);
+    if (zn && !memcmp(z, "Yaz0", 4)) arc = yaz0_unpack(z, zn, &an);
+    uint32_t doff, s, e;
+    if (arc && sarc_find(arc, an, "External_00.bffnt", &doff, &s, &e) >= 0 && e > s && doff + e <= an)
+        glyphs_pack_font(arc + doff + s, e - s);
+    free(z), free(arc);
+}
+
+static void font_widths_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
+    if (R == &images[0]) glyphs_pack_font(NULL, 0);
+    for (int k = 0; R == &images[0] && k < R->rom_nfiles; k++) {
+        const char *p = R->rom_files[k].path;
+        size_t pl = strlen(p);
+        char host[1200];
+        if (!strncmp(p, "Font/Font_", 10) && pl >= 7 && !strcmp(p + pl - 7, ".sbfarc") &&
+            mods_find_file(R->ov_sub, p, host, sizeof host, NULL, 0))
+            font_pack_note(host);
+    }
+    if (getenv("SAVAGEWIND_NO_HUD_LETTERS")) return;
+    int done = 0, nf = 0, mods = 0;
+    for (int k = 0; k < R->rom_nfiles && nf < 8; k++) {
+        const char *p = R->rom_files[k].path;
+        size_t pl = strlen(p);
+        if (strncmp(p, "Font/Font_", 10) || pl < 7 || strcmp(p + pl - 7, ".sbfarc")) continue;
+        char host[1200];
+        // (a mod's own font, a translation's: its copy gets the widths. Left as it was, the dim B and Y were drawn from
+        // those cells' own places, off centre and over the A, #1799)
+        bool mod = mods_find_file(R->ov_sub, p, host, sizeof host, NULL, 0);
+        FILE *hf = mod ? fopen(host, "rb") : NULL;
+        long hn = hf && !fseek(hf, 0, SEEK_END) ? ftell(hf) : -1;
+        size_t zn = mod ? (hn > 0 ? (size_t)hn : 0) : R->rom_files[k].size, an = 0, outn = 0;
+        if (zn < 16 || zn > (64u << 20)) { if (hf) fclose(hf); continue; }
+        uint8_t *z = malloc(zn), *arc = NULL, *out = NULL;
+        bool got = z && (mod ? !fseek(hf, 0, SEEK_SET) && fread(z, 1, zn, hf) == zn
+                             : romfs_image_pread(R->img, z, zn, R->rom_files[k].off) == (ssize_t)zn);
+        if (hf) fclose(hf);
+        if (got && !memcmp(z, "Yaz0", 4)) arc = yaz0_unpack(z, zn, &an);
+        uint32_t doff, s, e;
+        bool changed = false;
+        if (arc && sarc_find(arc, an, "External_00.bffnt", &doff, &s, &e) >= 0 && e > s && doff + e <= an) {
+            uint8_t *f = arc + doff + s;
+            size_t n = e - s;
+            for (size_t o = 0x14; o + 0x10 <= n; ) {  // (FFNT: the sections follow its 0x14-byte header)
+                uint32_t sz;
+                memcpy(&sz, f + o + 4, 4);
+                if (sz < 8 || o + sz > n) break;
+                if (!memcmp(f + o, "CWDH", 4)) {
+                    uint16_t lo = f[o + 8] | f[o + 9] << 8, hi = f[o + 10] | f[o + 11] << 8;
+                    for (int b = 0; b < 4; b++) {
+                        int cell = glyphs_letter_index(b), letter = b;  // (A B X Y: glyphs 0-3)
+                        if (cell < lo || cell > hi || letter < lo || 0x10 + 3 * (size_t)(cell - lo) + 3 > sz) continue;
+                        memcpy(f + o + 0x10 + 3 * (cell - lo), f + o + 0x10 + 3 * (letter - lo), 3);
+                        changed = true;
+                    }
+                    break;
+                }
+                o += sz;
+            }
+        }
+        if (changed) out = yaz0_pack(arc, an, z, &outn);
+        if (out) {
+            R->font_arcs[nf++] = out;
+            meta_copy(fmeta, foff, fsz);
+            uint64_t rel = R->ov_end - R->rom_data_off, size = outn;
+            memcpy(R->ov_meta + R->rom_files[k].meta + 8, &rel, 8);
+            memcpy(R->ov_meta + R->rom_files[k].meta + 0x10, &size, 8);
+            if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+            R->ov[R->ov_n++] = (Overlay){R->ov_end, size, NULL, -1, out};
+            R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
+            done++, mods += mod;
+        }
+        free(z), free(arc);
+    }
+    if (nf || done) LOG("[fs] HUD letters: %d font archive(s) with the letters' widths (%d of them a mod's)\n", done, mods);
 }
 
 // (Savage Wind+) Video > Haze: the air's haze. BOTW's outdoor haze is its atmospheric scattering, set per climate in
@@ -1046,13 +1733,17 @@ static void haze_walk_list(uint8_t *d, size_t n, size_t o, const uint32_t h[3], 
                                       //  names that this scaling turned teal)
 }
 static void haze_patch(void) {
-    int pct = g_settings.haze < HAZE_MIN ? HAZE_MIN : g_settings.haze;
-    if (pct >= 100 || R != &images[0] || R->npatches >= 16) return;
+    int pct = g_settings.haze < HAZE_MIN ? HAZE_MIN : g_settings.haze > HAZE_MAX ? HAZE_MAX : g_settings.haze;
+    if (g_settings.haze_low >= 0 && g_settings.haze_low < HAZE_MIN) {  // (savagewind.ini's haze_low: the player's call, #915)
+        pct = g_settings.haze_low;
+        LOG("[fs] haze: %d %% from savagewind.ini's haze_low (below the menu's %d %%)\n", pct, HAZE_MIN);
+    }
+    if (pct == 100 || R != &images[0] || R->npatches >= 16) return;
     static const char pack_path[] = "Pack/TitleBG.pack", name[] = "WorldMgr/normal.bwinfo";
     int k = 0;
     while (k < R->rom_nfiles && strcmp(R->rom_files[k].path, pack_path)) k++;
     char host[1200];
-    if (k == R->rom_nfiles || overlay_file(pack_path, host, sizeof host)) return;
+    if (k == R->rom_nfiles || mods_find_file(R->ov_sub, pack_path, host, sizeof host, NULL, 0)) return;
     uint8_t head[0x20];
     if (romfs_image_pread(R->img, head, 0x20, R->rom_files[k].off) != 0x20 || memcmp(head, "SARC", 4)) return;
     uint32_t doff;
@@ -1120,6 +1811,59 @@ static int shrine_sensor_note_host(const char *host) {
     return found;
 }
 
+// Game files damaged the same way in copies that go around (a bad dump: every report has the same SHA-256, and the
+// size is right). The game crashes when it loads one, with nothing in the crash that says why: they are checked once
+// at start, and a crash right after reading one names the file (fs_damaged_note, runtime/dispatch.c). Mods that
+// replace the file are left alone. #368, #1025, #879: King Rhoam's cutscene on the Great Plateau.
+static const struct { const char *path, *sha256, *where; } k_damaged[] = {
+    {"Event/Demo154_2.sbeventpack", "e74e7826f33b2cabf0fc62cc5989728a492583511a9782b424c4970ee30650da",
+     "the old man's cutscene on top of the Temple of Time (before the paraglider)"},
+};
+static int damaged_found = -1;  // (index in k_damaged)
+
+static void damaged_files_check(void) {
+    if (R != &images[0]) return;
+    char host[1200];
+    for (int k = 0; k < (int)(sizeof k_damaged / sizeof *k_damaged); k++) {
+        int i = 0;
+        while (i < R->rom_nfiles && strcmp(R->rom_files[i].path, k_damaged[k].path)) i++;
+        if (i == R->rom_nfiles || mods_find_file(R->ov_sub, k_damaged[k].path, host, sizeof host, NULL, 0)) continue;
+        size_t sz = R->rom_files[i].size;
+        uint8_t *buf = sz && sz <= (64u << 20) ? malloc(sz) : NULL;
+        struct AVSHA *sha = av_sha_alloc();
+        uint8_t d[32];
+        char hex[65] = "";
+        if (buf && sha && av_sha_init(sha, 256) >= 0 && romfs_image_pread(R->img, buf, sz, R->rom_files[i].off) == (ssize_t)sz) {
+            av_sha_update(sha, buf, sz);
+            av_sha_final(sha, d);
+            for (int j = 0; j < 32; j++) snprintf(hex + j * 2, 3, "%02x", d[j]);
+        }
+        free(buf);
+        av_free(sha);
+        if (strcmp(hex, k_damaged[k].sha256)) continue;
+        damaged_found = k;
+        LOG("[fs] DAMAGED GAME FILE: %s (SHA-256 %.12s..., a known bad dump). The game crashes in %s. Dump the game "
+            "from your Switch again and set up the game files again.\n", k_damaged[k].path, hex, k_damaged[k].where);
+    }
+}
+
+// For a crash: what to tell the player when the game read a known damaged file just before it (NULL otherwise)
+const char *fs_damaged_note(void) {
+    extern int fs_recent_files(const char **out, int max);
+    if (damaged_found < 0) return NULL;
+    const char *files[8];
+    int n = fs_recent_files(files, 8);
+    for (int i = 0; i < n; i++) {
+        if (!files[i] || strcmp(files[i], k_damaged[damaged_found].path)) continue;
+        static char note[512];
+        snprintf(note, sizeof note, "your game files have a damaged copy of %s (a known bad dump), which crashes %s. "
+                 "Dump the game from your Switch again and set up the game files again.", k_damaged[damaged_found].path,
+                 k_damaged[damaged_found].where);
+        return note;
+    }
+    return NULL;
+}
+
 static void shrine_sensor_note(void) {
     if (R != &images[0]) return;
     static const char pack_path[] = "Pack/Bootup.pack", name[] = "Sound/Resource/M_UI.bars";
@@ -1137,7 +1881,7 @@ static void shrine_sensor_note(void) {
         while (k < R->rom_nfiles && strcmp(R->rom_files[k].path, pack_path)) k++;
         uint8_t head[0x20];
         uint32_t doff = 0, ds = 0, de = 0;
-        if (k < R->rom_nfiles && !overlay_file(pack_path, host, sizeof host) &&
+        if (k < R->rom_nfiles && !mods_find_file(R->ov_sub, pack_path, host, sizeof host, NULL, 0) &&
             romfs_image_pread(R->img, head, 0x20, R->rom_files[k].off) == 0x20 && !memcmp(head, "SARC", 4)) {
             memcpy(&doff, head + 0xC, 4);
             uint8_t *tab = doff <= (16u << 20) && doff <= R->rom_files[k].size ? malloc(doff) : NULL;
@@ -1159,7 +1903,7 @@ static void shrine_sensor_note(void) {
     }
 
     // The loose Sound/Resource/M_UI.bars (a mod's own copy when it has one)
-    if (overlay_file(name, host, sizeof host)) found += shrine_sensor_note_host(host);
+    if (mods_find_file(R->ov_sub, name, host, sizeof host, NULL, 0)) found += shrine_sensor_note_host(host);
     else {
         int k = 0;
         while (k < R->rom_nfiles && strcmp(R->rom_files[k].path, name)) k++;
@@ -1187,6 +1931,81 @@ static uint32_t *rstb_entry(uint8_t *d, uint32_t ncrc, uint32_t nname, const cha
     return NULL;
 }
 
+// A mod's table (the overlay folder's) under the game's own (#1547): a table a mod manager left behind once its mods
+// were gone, or one made for other files, had shrine entries smaller than the files the game loads, and entering a
+// shrine stayed on the loading screen forever (the loader waits for room it never gets). Each of its entries gets at
+// least the game's size; a mod's bigger entries stay, and entries it lacks stay out (the game sizes those from the file).
+static void rstb_floor(uint8_t *d, uint32_t ncrc, uint32_t nname, const uint8_t *g, size_t gn) {
+    uint32_t gcrc = 0, gname = 0, raised = 0;
+    if (gn >= 12) memcpy(&gcrc, g + 4, 4), memcpy(&gname, g + 8, 4);
+    if (gn < 12 || memcmp(g, "RSTB", 4) || 12 + (uint64_t)gcrc * 8 + (uint64_t)gname * 132 > gn) return;
+    for (uint32_t i = 0, j = 0; i < ncrc && j < gcrc;) {  // (both sorted by crc32)
+        uint32_t ca, cb, va, vb;
+        memcpy(&ca, d + 12 + (uint64_t)i * 8, 4), memcpy(&cb, g + 12 + (uint64_t)j * 8, 4);
+        if (ca < cb) { i++; continue; }
+        if (cb < ca) { j++; continue; }
+        memcpy(&va, d + 12 + (uint64_t)i * 8 + 4, 4), memcpy(&vb, g + 12 + (uint64_t)j * 8 + 4, 4);
+        if (va < vb) memcpy(d + 12 + (uint64_t)i * 8 + 4, &vb, 4), raised++;
+        i++, j++;
+    }
+    for (uint32_t k = 0; k < gname; k++) {
+        const uint8_t *ge = g + 12 + (uint64_t)gcrc * 8 + (uint64_t)k * 132;
+        char name[129];
+        memcpy(name, ge, 128), name[128] = 0;
+        uint32_t *e = rstb_entry(d, ncrc, nname, name), gv, mv;
+        if (!e) continue;
+        memcpy(&gv, ge + 128, 4), memcpy(&mv, e, 4);
+        if (mv < gv) memcpy(e, &gv, 4), raised++;
+    }
+    if (raised)
+        LOG("[fs] overlay: %u ResourceSizeTable entries smaller than the game's given the game's sizes (a table left "
+            "from other mods makes loads wait forever, #1547)\n", raised);
+}
+
+// The packs in Pack/ have no entry in the game's table: it sizes them from the file. A table a mod manager wrote for a
+// mod's own TitleBG.pack kept that entry once the mod was off, smaller than the game's pack, and the pack no longer
+// loaded: a read at 0x38 while the game started, unless the mod was on again (SWMMPlus #20). An entry smaller than a
+// mod's own Dungeon pack (HD texture packs) never let the shrine load: its pack wasn't read and the loading screen
+// stayed forever (SWMMPlus #16). An entry for a pack gets at least the room the file the game will read takes, a mod's
+// or its own.
+static void rstb_pack_floor(uint8_t *d, uint32_t ncrc, uint32_t nname) {
+    int raised = 0;
+    for (int i = 0; i < R->rom_nfiles; i++) {
+        const char *p = R->rom_files[i].path;
+        size_t n = strlen(p);
+        if (n < 10 || strncmp(p, "Pack/", 5) || strcmp(p + n - 5, ".pack")) continue;
+        uint32_t *e = rstb_entry(d, ncrc, nname, p), v;
+        uint64_t size = R->rom_files[i].size;
+        if (R->ov_meta) memcpy(&size, R->ov_meta + R->rom_files[i].meta + 0x10, 8);  // (the overlay's file, when it has one)
+        uint64_t need = ((size + 31) & ~31ull) + 0x1000;
+        if (!e || need > UINT32_MAX) continue;
+        memcpy(&v, e, 4);
+        if (v >= need) continue;
+        v = (uint32_t)need;
+        memcpy(e, &v, 4);
+        raised++;
+    }
+    if (raised) LOG("[fs] overlay: %d pack entries in the mods' ResourceSizeTable smaller than the packs, raised (shrines never loaded, the "
+                    "game crashed at start)\n", raised);
+}
+
+// The biggest pack DungeonPackMgr may load from the mods in use (kernel.c shrine_extra). It asks at start, before the
+// add-on content is mounted, so this looks in the overlay folders themselves.
+uint64_t fs_shrine_pack_max(void) {
+    static const char *const subs[] = {"", "aoc/0010"}, *const more[] = {"RemainsFire", "RemainsWater", "RemainsWind", "RemainsElectric", "FinalTrial"};
+    uint64_t most = 0;
+    for (size_t k = 0; k < 2; k++)
+        for (int i = 0; i < 137 + 5; i++) {  // (Dungeon000-136: 120 up are the DLC's)
+            char p[64], host[4096];
+            struct stat sb;
+            if (i < 137) snprintf(p, sizeof p, "Pack/Dungeon%03d.pack", i);
+            else snprintf(p, sizeof p, "Pack/%s.pack", more[i - 137]);
+            if (mods_find_file(subs[k], p, host, sizeof host, NULL, 0) && !stat(host, &sb) && (uint64_t)sb.st_size > most)
+                most = (uint64_t)sb.st_size;
+        }
+    return most;
+}
+
 // A RomFS with the DLC merged into it (#188, #242): some dumping guides copy the DLC's RomFS over the game's, so its
 // main-map files (Map/MainField/D-7/D-7_Dynamic.smubin...) are the DLC's versions, a few KB bigger than the game's.
 // On the console the game reads those from the DLC (aoc:/0010/...), sized by their own "Aoc/0010/<path>" entries,
@@ -1198,7 +2017,7 @@ static bool romfs_has_dlc_merged(void) {
     static const char *const marks[] = {"System/AocVersion.txt", "Pack/AocMainField.pack"};
     char host[1200];
     for (int m = 0; m < 2; m++) {
-        if (overlay_file(marks[m], host, sizeof host)) return true;
+        if (mods_find_file(R->ov_sub, marks[m], host, sizeof host, NULL, 0)) return true;
         for (int i = 0; i < R->rom_nfiles; i++)
             if (!strcmp(R->rom_files[i].path, marks[m])) return true;
     }
@@ -1211,6 +2030,30 @@ static void rstb_name(const char *path, char *out, size_t cap) {
     snprintf(out, cap, "%s", path);
     char *dot = strrchr(out, '.');
     if (dot && dot[1] == 's' && strcmp(dot, ".sarc") && !strchr(dot, '/')) memmove(dot + 1, dot + 2, strlen(dot + 2) + 1);
+}
+
+// A file's size once loaded: a Yaz0 file's header gives it, any other is its size
+static uint64_t loaded_size(const uint8_t head[8], uint64_t size) {
+    return memcmp(head, "Yaz0", 4) ? size : (uint64_t)head[4] << 24 | head[5] << 16 | head[6] << 8 | head[7];
+}
+
+// The overlay folder's replacement for RomFS file i (host) loads bigger than the game's own: the game's loader takes a
+// file's room from the ResourceSizeTable, so it fails to load it (a mod's bigger font or text archive, #898) unless the
+// mod brings its own table. Its entry grows by the difference (rstb_patch), the game's entry keeping what it needs over
+// the file's size (PR #907).
+static void mod_grown(int i, const char *host, uint64_t host_size) {
+    uint8_t mine[8] = {0}, theirs[8] = {0};
+    FILE *f = fopen(host, "rb");
+    if (!f) return;
+    size_t got = fread(theirs, 1, 8, f);
+    fclose(f);
+    if (got < 8 || R->rom_files[i].size < 8 || romfs_image_pread(R->img, mine, 8, R->rom_files[i].off) != 8) return;
+    uint64_t own = loaded_size(mine, R->rom_files[i].size), mod = loaded_size(theirs, host_size);
+    if (mod <= own) return;
+    char name[300];
+    rstb_name(R->rom_files[i].path, name, sizeof name);
+    R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+    R->grown[R->ngrown++] = (GrownFile){strdup(name), mod - own, true};
 }
 
 // Room the model loader gets on top of the ResourceSizeTable's size for each model (.bfres), in KB. The loader makes a
@@ -1241,7 +2084,7 @@ static void rstb_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
     if (k == R->rom_nfiles) { LOG("[fs] voices: no %s, %d bigger banks left as they are\n", rstb_path, R->ngrown); return; }
     // A mod's table (the overlay folder's) needs the same growth: without it the game can't load what grew here
     struct stat over;
-    bool from_overlay = overlay_file(rstb_path, host, sizeof host) && !stat(host, &over);
+    bool from_overlay = mods_find_file(R->ov_sub, rstb_path, host, sizeof host, NULL, 0) && !stat(host, &over);
     size_t zn = from_overlay ? (size_t)over.st_size : R->rom_files[k].size, n = 0;
     uint8_t *z = malloc(zn), *d = NULL;
     if (from_overlay) {
@@ -1259,18 +2102,33 @@ static void rstb_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
         free(d);
         return;
     }
-    int changed = 0, dlc_changed = 0;
+    if (from_overlay) {
+        size_t gzn = R->rom_files[k].size, gn = 0;
+        uint8_t *gz = malloc(gzn), *g = NULL;
+        if (gz && romfs_image_pread(R->img, gz, gzn, R->rom_files[k].off) == (ssize_t)gzn) g = yaz0_unpack(gz, gzn, &gn);
+        free(gz);
+        if (g) rstb_floor(d, ncrc, nname, g, gn);
+        free(g);
+        rstb_pack_floor(d, ncrc, nname);
+    }
+    int changed = 0, dlc_changed = 0, mods = 0;
     uint64_t added = 0, dlc_added = 0;
     for (int g = 0; g < R->ngrown; g++) {
-        uint32_t grow = (uint32_t)((R->grown[g].grow + 31) & ~31ull) + 32, *size = rstb_entry(d, ncrc, nname, R->grown[g].path);
+        if (R->grown[g].mod && from_overlay) continue;
+        char rname[300];
+        rstb_name(R->grown[g].path, rname, sizeof rname);
+        uint32_t grow = (uint32_t)((R->grown[g].grow + 31) & ~31ull) + 32, *size = rstb_entry(d, ncrc, nname, rname);
         if (!size) continue;  // (no entry: the game sizes it from the file, the dialogue streams)
         uint32_t v;
         memcpy(&v, size, 4);
+        if ((uint64_t)v + grow > UINT32_MAX) continue;
         v += grow;
         memcpy(size, &v, 4);
         changed++;
         added += grow;
+        mods += R->grown[g].mod;
     }
+    if (mods) LOG("[fs] overlay: %d ResourceSizeTable entries grown for files bigger than the game's own\n", mods);
     if (merged) {
         char name[300], aoc[320];
         for (int i = 0; i < R->rom_nfiles; i++) {
@@ -1314,8 +2172,8 @@ static void rstb_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
     R->ov[R->ov_n++] = (Overlay){R->ov_end, size, NULL, -1, R->rstb_blob};
     R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
     if (R->ngrown)
-        LOG("[fs] voices: %d files bigger than the game's own, %d ResourceSizeTable entries grown (%llu KB in all)\n",
-            R->ngrown, changed, (unsigned long long)(added >> 10));
+        LOG("[fs] voices, HUD layout and mods: %d files bigger than the game's own, %d ResourceSizeTable entries "
+            "grown (%llu KB in all)\n", R->ngrown, changed, (unsigned long long)(added >> 10));
 }
 
 static void rom_index(void) {
@@ -1354,9 +2212,10 @@ static void rom_index(void) {
     // (in a copy) to point them at data appended past the end of the image; reads there go to host files.
     for (int i = 0; i < R->rom_nfiles; i++) {
         char host[1200];
-        if (!overlay_file(R->rom_files[i].path, host, sizeof host)) continue;
+        if (!mods_find_file(R->ov_sub, R->rom_files[i].path, host, sizeof host, NULL, 0)) continue;
         struct stat sb;
         if (stat(host, &sb)) continue;
+        if (R == &images[0]) mod_grown(i, host, (uint64_t)sb.st_size);
         meta_copy(fmeta, foff, fsz);
         uint64_t rel = R->ov_end - R->rom_data_off, size = (uint64_t)sb.st_size;
         memcpy(R->ov_meta + R->rom_files[i].meta + 8, &rel, 8);
@@ -1372,12 +2231,13 @@ static void rom_index(void) {
     }
     // The title screen's version line shows System/Version.txt ("1.8.2") through "Ver.%s": it reads "Savage Wind
     // <major>.<minor>" instead (the "Ver." goes in fs_title_version_patch), unless the overlay folder replaces the
-    // file. The line's text box holds 15 characters, so the full version is only in Savage Wind Configuration.
+    // file. The game keeps that file's text in 16 bytes, so the whole version comes from rt_title_version_text where
+    // the game code has that patch; this is what is left without it.
     for (int i = 0; i < R->rom_nfiles; i++) {
         if (strcmp(R->rom_files[i].path, "System/Version.txt")) continue;
         char host[1200];
         struct stat sb;
-        if (overlay_file(R->rom_files[i].path, host, sizeof host) && !stat(host, &sb)) break;
+        if (mods_find_file(R->ov_sub, R->rom_files[i].path, host, sizeof host, NULL, 0) && !stat(host, &sb)) break;
         extern const char *rt_version(void);  // (runtime/ui/launcher.mm)
         static char text[64];
         const char *v = rt_version(), *dot = strchr(v, '.');
@@ -1394,6 +2254,8 @@ static void rom_index(void) {
         break;
     }
     hud_letters_patch(fmeta, foff, fsz);
+    if (R == &images[0]) title_footer_patch(fmeta, foff, fsz);
+    font_widths_patch(fmeta, foff, fsz);
     text_sheets_scan();
     menu_tex_scan();
     if (R == &images[0] && !atomic_load_explicit(&inventory_clip_layout_valid, memory_order_acquire))
@@ -1402,6 +2264,7 @@ static void rom_index(void) {
     haze_patch();
     shrine_sensor_note();
     if (R == &images[0]) dualsense_fx_load(g_romfs_dir);  // (the DualSense's haptic effects: their sounds, read aside)
+    damaged_files_check();
     if (R->ov_n) LOG("[fs] overlay: %d romfs files replaced\n", R->ov_n);
     if (R->ov_meta) { R->patches[R->npatches++] = (Patch){R->ov_meta_off, R->ov_meta_size, R->ov_meta}; }
     add_new_files(h, dmeta, dsz, fsz);
@@ -1418,6 +2281,19 @@ void fs_title_version_patch(void) {
     char *fmt = (char *)(uintptr_t)g_site.title_version_format;
     if (memcmp(fmt, "Ver.%s", 7)) { LOG("[fs] title version: \"Ver.%%s\" not found, left as is\n"); return; }
     memcpy(fmt, "%s", 3);
+}
+
+// The version line's own text (tools/patches.py _title_version_text, where main loads System/Version.txt's for it):
+// "Savage Wind" and the whole version without -alpha.N / -beta.N, "Savage Wind 0.6.0". The game keeps Version.txt's
+// text in 16 bytes, which cut it to "Savage Wind 0.6". orig: the game's own, when there is nothing here.
+uint64_t rt_title_version_text(uint64_t orig) {
+    static char text[48];
+    if (!text[0]) {
+        extern const char *rt_version(void);  // (runtime/ui/launcher.mm)
+        const char *v = rt_version();
+        snprintf(text, sizeof text, "Savage Wind %.*s", (int)strcspn(v, "-+ "), v);
+    }
+    return text[0] ? (uint64_t)(uintptr_t)text : orig;
 }
 
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.
@@ -1437,8 +2313,12 @@ static ssize_t romfs_read(RomImage *m, uint8_t *dst, uint64_t size, uint64_t off
                 r = in < m->ov[i].size ? (ssize_t)(n < m->ov[i].size - in ? n : m->ov[i].size - in) : 0;
                 memcpy(dst + done, m->ov[i].mem + in, (size_t)r);
             } else {
-                if (m->ov[i].fd < 0) m->ov[i].fd = open(m->ov[i].path, O_RDONLY);
-                r = in < m->ov[i].size ? pread(m->ov[i].fd, dst + done, n < m->ov[i].size - in ? n : m->ov[i].size - in, (off_t)in) : 0;
+                // (opened for this read only: kept open, each mod file read held a descriptor to the end, and a
+                // texture pack of 3668 files passed Linux's usual 1024 after two hours of travel; every file read
+                // then failed and the game froze, #1538)
+                int fd = in < m->ov[i].size ? open(m->ov[i].path, O_RDONLY) : -1;
+                r = fd >= 0 ? pread(fd, dst + done, n < m->ov[i].size - in ? n : m->ov[i].size - in, (off_t)in) : 0;
+                if (fd >= 0) close(fd);
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -1472,23 +2352,27 @@ static uint64_t romfs_file_start(uint64_t off) {
     return ~0ull;
 }
 
+// The game's own RomFS image is open (the game opens it soon after it starts; a reboot closes it): fs_game_file can read
+// it from any thread
+bool fs_game_files_open(void) { return atomic_load_explicit(&game_image_open, memory_order_acquire); }
+
 // A whole file of the game's own RomFS image, as the image has it (not the overlay folder's), malloc'd (free it); NULL
-// if it isn't there. For host features that read the player's game data (runtime/items.c).
+// if it isn't there, or the image isn't open. For host features that read the player's game data (runtime/items.c,
+// runtime/collectibles_table.c), from any thread: a reboot waits for a read in progress before it closes the image.
 uint8_t *fs_game_file(const char *path, size_t *out_n) {
     RomImage *m = &images[0];
-    if (!m->img) return NULL;
-    for (int k = 0; k < m->rom_nfiles; k++) {
+    uint8_t *d = NULL;
+    pthread_mutex_lock(&game_file_lock);
+    for (int k = 0; fs_game_files_open() && k < m->rom_nfiles; k++) {
         if (strcmp(m->rom_files[k].path, path)) continue;
         size_t n = m->rom_files[k].size;
-        uint8_t *d = malloc(n ? n : 1);
-        if (d && romfs_image_pread(m->img, d, n, m->rom_files[k].off) == (ssize_t)n) {
-            *out_n = n;
-            return d;
-        }
-        free(d);
-        return NULL;
+        d = malloc(n ? n : 1);
+        if (d && romfs_image_pread(m->img, d, n, m->rom_files[k].off) == (ssize_t)n) *out_n = n;
+        else free(d), d = NULL;
+        break;
     }
-    return NULL;
+    pthread_mutex_unlock(&game_file_lock);
+    return d;
 }
 
 // Path of the file of image m containing image offset `off` (NULL if none).
@@ -1501,6 +2385,36 @@ static const char *image_file_at(const RomImage *m, uint64_t off) {
         else return m->rom_files[mid].path;
     }
     return NULL;
+}
+
+// Music volume (runtime/music_volume.c): at the game's first read of a music file of image m, its channels'
+// coefficients are noted from the file as the game reads it (a mod's copy first): a stream's header and INFO block, or a
+// whole bank. Each file once; a file that is not music costs the path test only.
+static void music_note_read(RomImage *m, uint64_t off) {
+    int lo = 0, hi = m->rom_nfiles - 1;
+    const RomFile *f = NULL;
+    while (lo <= hi && !f) {
+        int mid = (lo + hi) / 2;
+        if (off < m->rom_files[mid].off) hi = mid - 1;
+        else if (off >= m->rom_files[mid].off + m->rom_files[mid].size) lo = mid + 1;
+        else f = &m->rom_files[mid];
+    }
+    if (!f || !music_path(f->path)) return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static const RomFile *done[2048];
+    static int ndone;
+    pthread_mutex_lock(&lock);
+    int seen = 0;
+    for (int i = 0; i < ndone && !seen; i++) seen = done[i] == f;
+    if (!seen && ndone < 2048) done[ndone++] = f;
+    pthread_mutex_unlock(&lock);
+    if (seen) return;
+    size_t pl = strlen(f->path), n = f->size;
+    if (pl > 6 && !strcasecmp(f->path + pl - 6, ".bfstm") && n > 0x10000) n = 0x10000;   // (header and INFO block)
+    if (!n || n > (32u << 20)) return;
+    uint8_t *d = malloc(n);
+    if (d && romfs_read(m, d, n, f->off) == (ssize_t)n) music_note_file(f->path, d, n);
+    free(d);
 }
 
 // The last RomFS files the game read, newest last, for a crash report (runtime/dispatch.c): a file that makes the
@@ -1530,11 +2444,23 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
         if (size > b->size) size = b->size;
         kernel_watch_write("romfs read", b->addr, size);
+        // As on the console, a thread waiting for a file lets its core go. Holding it, a read from a cold hard drive
+        // stopped every game thread of that core, the main one too, and with it the frame (#1580)
+        kernel_host_work_begin();
         uint64_t ft0 = plat_now_ns();
+#ifdef _WIN32
+        // (the heap's pages commit as they are touched: a mod's file, or any from one romfs.bin, read into pages nothing had
+        // touched yet failed and the game got zeros)
+        if (plat_guest_sparse_heap_enabled()) plat_commit(b->addr, size);
+#endif
+        guest_os_write_begin(b->addr, size);  // (opt tex_track: pread into read-only pages fails)
         ssize_t n = romfs_read(m, (uint8_t *)(uintptr_t)b->addr, size, off);
+        guest_os_write_end();
         perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
         if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
+        if (n > 0) music_note_read(m, off);
+        kernel_host_work_end();
         if (m != &images[0]) {  // (add-on content: its shrines and Divine Beasts)
             const char *path = image_file_at(m, off);
             static const char *last;
@@ -1590,6 +2516,7 @@ static Service *open_image(int k, const char *dir, const char *name) {
         R = m;
         rom_index();
         R = &images[0];
+        if (!k) atomic_store_explicit(&game_image_open, true, memory_order_release);
     }
     Storage *st = calloc(1, sizeof *st);
     st->img = m;
@@ -1616,8 +2543,28 @@ static void aoc_dir(int index, char *out, size_t n) {
 
 uint64_t fs_aoc_base_id(void) { return (g_program_id & ~0xFFFull) + 0x1000; }
 
+// Whether the DLC set up can be given to the game at all (#1180): an aoc1 without the DLC's data (a missing folder
+// such as Game/ or Pack/, no System/AocVersion.txt, or the second pack's 1-file folder in aoc1's place) made the game
+// crash on the start screen as soon as it mounted it; without it the game runs, as with no DLC. Only missing videos
+// (aoc1/Movie) still give it: the DLC plays, its cutscenes don't. Checked once, after the start screen's setup.
+static bool aoc_usable(void) {
+    static int usable = -1;
+    if (usable < 0) {
+        char root[1100];
+        const char *slash = strrchr(g_romfs_dir, '/');
+        snprintf(root, sizeof root, "%.*s", slash ? (int)(slash - g_romfs_dir) : 1, slash ? g_romfs_dir : ".");
+        RtDlcCheck c = rt_dlc_check(root);
+        usable = !(c.state == RT_DLC_SWAPPED || (c.state == RT_DLC_INCOMPLETE && strcmp(c.detail, "aoc1/Movie")));
+        if (!usable)
+            LOG("[fs] add-on content left out: the DLC set up is %s (%s): the game runs without it. Set the DLC up "
+                "again on the start screen\n", rt_dlc_state_name(c.state), c.detail[0] ? c.detail : "aoc1 and aoc2");
+    }
+    return usable;
+}
+
 bool fs_aoc_present(int index) {
     if (index < 1 || index > AOC_MAX || !g_romfs_dir) return false;
+    if (!aoc_usable()) return false;
     char dir[1100];
     aoc_dir(index, dir, sizeof dir);
     struct stat sb;
@@ -1635,8 +2582,192 @@ static Service *open_aoc_storage(int index) {
 }
 
 // ------------------------------------------------------------------ host-directory filesystem
-typedef struct { char root[1024]; } HostFs;
-typedef struct { int fd; char path[1100]; uint8_t *patched; uint64_t patched_size; } HostFile;
+typedef struct { char root[1024]; bool save_history; } HostFs;
+static bool g_save_history_session;
+static atomic_bool g_save_history_dirty, g_save_history_retention;
+static pthread_mutex_t save_history_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Only the native Load transition can arm the one read of the archived data.
+static pthread_mutex_t history_play_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic HistoryPlayStatus history_play_status;
+static struct {
+    uint8_t *data;
+    size_t size;
+    char id[65];
+    uint64_t deadline;
+    unsigned slot;
+    bool master;
+} history_play;
+
+static void history_play_clear(HistoryPlayStatus status) {  // (lock held)
+    free(history_play.data);
+    history_play.data = NULL;
+    atomic_store(&history_play_status, status);
+}
+
+RT_ON_RESET(history_play_reset) {
+    pthread_mutex_lock(&history_play_lock);
+    history_play_clear(HISTORY_PLAY_IDLE);
+    pthread_mutex_unlock(&history_play_lock);
+}
+
+bool fs_history_play_available(void) {
+    return g_site.history_pause_poll && g_save_history_session;
+}
+
+bool fs_history_play_ready(void) {
+    return fs_history_play_available() && framepace_save_load_ui() &&
+           !framepace_loading_ui() && !LD8(g_site.history_dialog_done);
+}
+
+HistoryPlayStatus fs_history_play_status(void) {
+    pthread_mutex_lock(&history_play_lock);
+    if (history_play.data && plat_now_ns() > history_play.deadline)
+        history_play_clear(HISTORY_PLAY_INTERRUPTED);
+    HistoryPlayStatus status = atomic_load(&history_play_status);
+    pthread_mutex_unlock(&history_play_lock);
+    return status;
+}
+
+// The native confirmation callback will proceed through the anchor slot after this succeeds.
+bool fs_history_play_native(const char *id, int source_slot, unsigned anchor_slot, bool master) {
+    if (!fs_history_play_ready() || anchor_slot >= 8) return false;
+    size_t size;
+    bool mode;
+    uint8_t *data = sc_load_entry_read(sp_session_save_dir(), source_slot, id, &size, &mode);
+    pthread_mutex_lock(&history_play_lock);
+    bool armed = data && mode == master && !history_play.data && fs_history_play_ready();
+    if (armed) {
+        history_play.data = data;
+        history_play.size = size;
+        history_play.slot = anchor_slot;
+        history_play.master = master;
+        strcpy(history_play.id, id);
+        history_play.deadline = plat_now_ns() + 30000000000ull;
+        atomic_store(&history_play_status, HISTORY_PLAY_LOADING);
+    } else {
+        free(data);
+    }
+    pthread_mutex_unlock(&history_play_lock);
+    return armed;
+}
+
+bool fs_history_play_request(const char *id) {
+    if (!fs_history_play_ready()) return false;
+    size_t size;
+    bool master;
+    uint8_t *data = sc_history_read(sp_session_save_dir(), id, &size, &master);
+    pthread_mutex_lock(&history_play_lock);
+    bool queued = data && !history_play.data && fs_history_play_ready();
+    if (queued) {
+        history_play.data = data;
+        history_play.size = size;
+        history_play.master = master;
+        strcpy(history_play.id, id);
+        history_play.deadline = plat_now_ns() + 5000000000ull;
+        atomic_store(&history_play_status, HISTORY_PLAY_QUEUED);
+    } else {
+        if (!history_play.data)
+            history_play_clear(data ? HISTORY_PLAY_INTERRUPTED : HISTORY_PLAY_BAD_SAVE);
+        free(data);
+    }
+    pthread_mutex_unlock(&history_play_lock);
+    return queued;
+}
+
+void rt_history_confirm(Cpu *cpu, int title) {
+    if (atomic_load(&history_play_status) != HISTORY_PLAY_QUEUED || !!title != framepace_title_ui()) return;
+    pthread_mutex_lock(&history_play_lock);
+    if (atomic_load(&history_play_status) != HISTORY_PLAY_QUEUED) goto done;
+    uint64_t manager = LD64(g_site.history_save_manager);
+    if (plat_now_ns() > history_play.deadline || !manager || !fs_history_play_ready()) {
+        history_play_clear(HISTORY_PLAY_INTERRUPTED);
+        goto done;
+    }
+
+    // Ask the game for its first visible slot in the active difficulty. It supplies the normal load context,
+    // including the difficulty, and remains on disk while the Load transition reads the archived payload.
+    Cpu call = *cpu;
+    call.x[0] = manager;
+    call.x[1] = call.x[2] = 0;
+    guest_call(&call, g_site.history_slot_info);
+    uint64_t record = call.x[0];
+    if (!record || !LD8(record + 0x300) || (LD8(record + 0x304) != 0) != history_play.master) {
+        history_play_clear(HISTORY_PLAY_WRONG_MODE);
+        goto done;
+    }
+    unsigned slot = LD32(record + 0x2fc);
+    if (slot >= 8) {
+        history_play_clear(HISTORY_PLAY_INTERRUPTED);
+        goto done;
+    }
+    history_play.slot = slot;
+    history_play.deadline = plat_now_ns() + 30000000000ull;
+    atomic_store(&history_play_status, HISTORY_PLAY_LOADING);
+    ST32(g_site.history_dialog_row, 0);
+    ST32(g_site.history_dialog_slot, slot);
+    ST8(g_site.history_dialog_confirmed, 1);
+    ST8(g_site.history_dialog_done, 1);
+done:
+    pthread_mutex_unlock(&history_play_lock);
+}
+
+static uint8_t *history_play_file(const char *relative, uint64_t *size) {
+    if (atomic_load(&history_play_status) != HISTORY_PLAY_LOADING) return NULL;
+    uint8_t *data = NULL;
+    pthread_mutex_lock(&history_play_lock);
+    if (atomic_load(&history_play_status) == HISTORY_PLAY_LOADING) {
+        char expected[] = "/0/game_data.sav";
+        expected[1] += history_play.slot;
+        if (plat_now_ns() > history_play.deadline) {
+            history_play_clear(HISTORY_PLAY_INTERRUPTED);
+        } else if (!strcmp(relative, expected)) {
+            data = history_play.data;
+            *size = history_play.size;
+            history_play.data = NULL;
+            atomic_store(&history_play_status, HISTORY_PLAY_IDLE);
+            LOG("[saves] loading manual checkpoint %.64s through slot %u\n", history_play.id, history_play.slot);
+        }
+    }
+    pthread_mutex_unlock(&history_play_lock);
+    return data;
+}
+
+static void capture_manual_saves(void) {
+    if (!atomic_load(&g_save_history_retention)) return;
+    ScReport r = {0};
+    if (sc_history_capture(sp_session_save_dir(), &r) != SC_OK) {
+        fprintf(stderr, "[saves] manual history: %s\n", r.detail);
+        atomic_store(&g_save_history_dirty, true);  // retry on the next commit
+    }
+    sc_report_free(&r);
+}
+
+void fs_manual_history_set_retention(bool retain) {
+    atomic_store(&g_save_history_retention, retain);
+}
+
+void fs_manual_history_start(bool have_save_lock) {
+    g_save_history_session = have_save_lock;
+    fs_manual_history_set_retention(g_settings.retain_manual_saves);
+    atomic_store(&g_save_history_dirty, false);
+    if (g_save_history_session) capture_manual_saves();
+}
+typedef struct { int fd; char path[1100]; uint8_t *patched; uint64_t patched_size; bool written, save_written; } HostFile;  // (written: since its last Flush)
+
+// The game wrote a file of a save (game_data.sav, or caption.sav next to it: Master Mode's mark): the achievements
+// read the save now, as played - before the game may load it back (after Ganon's end it does at once)
+static void save_written(const char *path) {
+    size_t n = strlen(path);
+    if (n >= 13 && !strcmp(path + n - 13, "game_data.sav")) {
+        ach_game_wrote(path);
+        map_stamps_save_written(path);
+    } else if (n >= 11 && !strcmp(path + n - 11, "caption.sav") && n < 1100) {
+        char g[1100];
+        snprintf(g, sizeof g, "%.*sgame_data.sav", (int)(n - 11), path);
+        if (!access(g, F_OK)) ach_game_wrote(g);
+    }
+}
 // (test only) runtime/services/test_warp.c: game_data.sav read with some values rewritten (SAVAGEWIND_TEST_WARP...)
 bool test_warp_active(void);
 void test_warp_patch(uint8_t *data, uint64_t size);
@@ -1682,12 +2813,60 @@ static bool fs_retry(int *tries, const char *op, const char *path) {
     return false;
 }
 
+// Flush (nn::fs::IFile::Flush: the game flushes each file of a save, five a save) puts the file on the disk. Its data is
+// already in the system's cache (pwrite), and the flush to the disk (_commit, FlushFileBuffers on Windows) waited on
+// the thread saving: 1-3 ms a file on an NVMe drive, far more on a SATA SSD or a hard disk, so "Saving..." hitched
+// (PR #881). It goes to a thread of its own, which opens the file again by its path, so the game's handle is never
+// held: the save still reaches the disk moments later. Queued twice before its flush starts: flushed once.
+#define FLUSH_QUEUE 32
+static char *flush_queue[FLUSH_QUEUE];
+static int flush_n;
+static pthread_mutex_t flush_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flush_cv = PTHREAD_COND_INITIALIZER;
+
+static void *flusher(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&flush_lock);
+        while (!flush_n) pthread_cond_wait(&flush_cv, &flush_lock);
+        char *path = flush_queue[0];
+        memmove(flush_queue, flush_queue + 1, sizeof *flush_queue * (size_t)--flush_n);
+        pthread_mutex_unlock(&flush_lock);
+        if (!plat_file_flush(path) && errno != ENOENT) LOG("[fs] flush %s failed: %s\n", path, strerror(errno));
+        free(path);
+    }
+    return NULL;
+}
+
+// False when it can't be queued (no thread, or the queue is full): the caller flushes it itself
+static bool flush_later(const char *path) {
+    static int started;  // 0 not yet, 1 running, -1 couldn't start
+    pthread_mutex_lock(&flush_lock);
+    if (!started) {
+        pthread_t t;
+        started = pthread_create(&t, NULL, flusher, NULL) ? -1 : 1;
+        if (started > 0) pthread_detach(t);
+    }
+    bool queued = false;
+    for (int i = 0; i < flush_n && !queued; i++) queued = !strcmp(flush_queue[i], path);
+    if (!queued && started > 0 && flush_n < FLUSH_QUEUE && (flush_queue[flush_n] = strdup(path))) flush_n++, queued = true;
+    if (queued) pthread_cond_signal(&flush_cv);
+    pthread_mutex_unlock(&flush_lock);
+    return queued;
+}
+
+static bool is_save_path(const char *p) {
+    size_t n = g_save_dir ? strlen(g_save_dir) : 0;
+    return n && !strncmp(p, g_save_dir, n) && (p[n] == '/' || p[n] == '\\' || !p[n]);
+}
+
 // The game closed the file's session: its host descriptor (a Windows handle each) and the copy of the save go.
 static void file_close(Service *s) {
     HostFile *f = s->state;
     if (!f) return;
     s->state = NULL;
     if (f->fd >= 0) close(f->fd);
+    if (f->save_written) save_written(f->path);
     free(f->patched);
     free(f);
 }
@@ -1700,7 +2879,7 @@ static void dir_close(Service *s) {
     free(d);
 }
 
-static void file(Service *s, IpcReq *req, IpcResp *resp) {
+static void file_op(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
     switch (req->cmd) {
     case 0: {  // Read(option, offset, size) -> B
@@ -1712,12 +2891,16 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
                 if (plat_guest_sparse_heap_enabled()) plat_commit(b->addr, (uint64_t)size);
         #endif
         ssize_t n;
-        if (f->patched) {  // (test warp)
+        if (f->patched) {  // (test warp or manual checkpoint)
             n = off >= 0 && (uint64_t)off < f->patched_size ? (ssize_t)((uint64_t)size < f->patched_size - (uint64_t)off ? (uint64_t)size : f->patched_size - (uint64_t)off) : 0;
-            memcpy((void *)(uintptr_t)b->addr, f->patched + off, (size_t)n);
+            if (n > 0) memcpy((void *)(uintptr_t)b->addr, f->patched + off, (size_t)n);
+        } else if (f->fd < 0) {
+            n = 0;
         } else {
             uint64_t ft0 = plat_now_ns();
+            guest_os_write_begin(b->addr, size > 0 ? (uint64_t)size : 0);  // (opt tex_track: pread into read-only pages fails)
             n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+            guest_os_write_end();
             perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
             if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         }
@@ -1729,6 +2912,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 1: {  // Write(option, offset, size) <- A
+        if (f->fd < 0 || (is_save_path(f->path) && bench_drops_save())) break;
         int64_t off = IN(int64_t, 8), size = IN(int64_t, 16);
         IpcBuf *a = in_buf(req, 0);
         if (strstr(f->path, "savedata"))
@@ -1737,26 +2921,41 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         ssize_t w;
         while ((w = pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off)) < 0 && fs_retry(&tries, "write", f->path)) {}
         if (w < 0) resp->result = errno_result();
+        else if (is_save_path(f->path)) ach_autosave_note_write();  // (#1275)
+        f->written = true;
         free(f->patched);  // (the game saved: its own data from now on)
         f->patched = NULL;
         break;
     }
-    case 2: fsync(f->fd); break;
+    case 2:  // Flush
+        if (f->fd >= 0 && f->written && !(is_save_path(f->path) && bench_drops_save()) && !flush_later(f->path))
+            fsync(f->fd);  // (its result unread, as before)
+        f->written = false;
+        break;
     case 3: {
+        if (f->fd < 0 || (is_save_path(f->path) && bench_drops_save())) break;
         int tries = 0, r;
         while ((r = ftruncate(f->fd, IN(int64_t, 0))) && fs_retry(&tries, "resize", f->path)) {}
         if (r) resp->result = errno_result();
+        f->written = true;
         break;
     }
     case 4: {
         struct stat sb;
-        fstat(f->fd, &sb);
-        OUT(int64_t, 0) = sb.st_size;
+        OUT(int64_t, 0) = f->patched ? (int64_t)f->patched_size :
+                          f->fd >= 0 && !fstat(f->fd, &sb) ? sb.st_size : 0;
         resp_size(resp, 8);
         break;
     }
     default: LOG("[fs] IFile cmd %u (ok)\n", req->cmd);
     }
+}
+
+// (the disk's work, and the waits of fs_retry, with the thread's core let go: see storage)
+static void file(Service *s, IpcReq *req, IpcResp *resp) {
+    kernel_host_work_begin();
+    file_op(s, req, resp);
+    kernel_host_work_end();
 }
 
 static void directory(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1823,10 +3022,32 @@ static int rm_rf(const char *p, bool keep_root) {
     return keep_root ? 0 : rmdir(p);
 }
 
-static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+static void filesystem_op(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
     host_path(fs, in_path(req, 0), p, sizeof p);
+    static int log_saves = -1;  // SAVAGEWIND_LOG_SAVES=1: what the game creates, deletes and renames in its save folder
+    if (log_saves < 0) log_saves = getenv("SAVAGEWIND_LOG_SAVES") && strcmp(getenv("SAVAGEWIND_LOG_SAVES"), "0");
+    if (log_saves && (req->cmd <= 6 || req->cmd == 13)) {
+        static const char *const what[] = {"create", "delete", "mkdir", "rmdir", "rmdir -r", "rename", "rename dir"};
+        if (req->cmd == 5 || req->cmd == 6) host_path(fs, in_path(req, 1), p2, sizeof p2);
+        LOG("[fs] save: %s %s%s%s\n", req->cmd == 13 ? "clean dir" : what[req->cmd], p,
+            req->cmd == 5 || req->cmd == 6 ? " -> " : "", req->cmd == 5 || req->cmd == 6 ? p2 : "");
+    }
+    if (is_save_path(p) && (req->cmd <= 6 || req->cmd == 13 || (req->cmd == 8 && (IN(uint32_t, 0) & 2))) && bench_drops_save()) {
+        if (req->cmd == 8) {
+            HostFile *f = calloc(1, sizeof *f);
+            f->fd = -1;
+            strlcpy(f->path, p, sizeof f->path);
+            Service *fsvc = service_new("IFile", file, f);
+            fsvc->on_close = file_close;
+            ipc_return_object(resp, fsvc);
+        }
+        return;
+    }
+    if (fs->save_history && (req->cmd <= 6 || req->cmd == 13 ||
+                             (req->cmd == 8 && (IN(uint32_t, 0) & 2))))
+        atomic_store(&g_save_history_dirty, true);
     int tries = 0, r;
     switch (req->cmd) {
     case 0: {  // CreateFile(option, size)
@@ -1855,6 +3076,8 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         host_path(fs, in_path(req, 1), p2, sizeof p2);
         while ((r = rename(p, p2)) && fs_retry(&tries, "rename", p)) {}
         if (r) resp->result = errno_result();
+        else if (strlen(p2) >= 13 && !strcmp(p2 + strlen(p2) - 13, "game_data.sav")) ach_set_active(p2);  // (saved via a temp file)
+        if (!r) save_written(p2);
         break;
     case 7: {  // GetEntryType
         struct stat sb;
@@ -1872,7 +3095,16 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         f->fd = fd;
         strlcpy(f->path, p, sizeof f->path);
         size_t pl = strlen(p);
-        if (pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && test_warp_active()) {
+        f->save_written = (mode & 2) && ((pl >= 13 && !strcmp(p + pl - 13, "game_data.sav")) ||
+                                         (pl >= 11 && !strcmp(p + pl - 11, "caption.sav")));
+        if (pl >= 13 && !strcmp(p + pl - 13, "game_data.sav")) {  // the playthrough being played (achievements)
+            ach_set_active(p);
+            if (!(mode & 2)) ach_game_loaded(p);  // (opened to read: loaded; to write, it's being saved over)
+            if (log_saves) LOG("[fs] save: open %s %s\n", mode & 2 ? "write" : "read", p);
+        }
+        if (fs->save_history && !(mode & 2))
+            f->patched = history_play_file(p + strlen(fs->root), &f->patched_size);
+        if (!f->patched && pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && test_warp_active()) {
             struct stat sb;
             if (!fstat(fd, &sb) && sb.st_size > 0 && (f->patched = malloc((size_t)sb.st_size)) &&
                 pread(fd, f->patched, (size_t)sb.st_size, 0) == (ssize_t)sb.st_size) {
@@ -1882,6 +3114,12 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
                 free(f->patched);
                 f->patched = NULL;
             }
+        }
+        if (pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && !(mode & 2)) {
+            char from[1300] = "";  // (a manual checkpoint's folder: save_convert.c sc_history_read)
+            if (f->patched && fs->save_history)
+                snprintf(from, sizeof from, "%s-manual-history/%s", sp_session_save_dir(), history_play.id);
+            map_stamps_save_read(p, f->patched, f->patched_size, *from ? from : NULL);
         }
         Service *fsvc = service_new("IFile", file, f);
         fsvc->on_close = file_close;
@@ -1900,7 +3138,14 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         ipc_return_object(resp, dsvc);
         break;
     }
-    case 10: break;  // Commit
+    case 10:  // Commit: the files of a slot have been written
+        if (log_saves && is_save_path(p)) LOG("[fs] save: commit %s\n", fs->root);
+        if (fs->save_history && atomic_load(&g_save_history_retention) && atomic_load(&g_save_history_dirty)) {
+            pthread_mutex_lock(&save_history_lock);
+            if (atomic_exchange(&g_save_history_dirty, false)) capture_manual_saves();
+            pthread_mutex_unlock(&save_history_lock);
+        }
+        break;
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
     case 13: rm_rf(p, true); break;
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
@@ -1908,9 +3153,16 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
+static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {  // (its core let go, as file)
+    kernel_host_work_begin();
+    filesystem_op(s, req, resp);
+    kernel_host_work_end();
+}
+
 static Service *open_host_fs(const char *sub) {
     HostFs *fs = calloc(1, sizeof *fs);
     g_save_dir = sp_session_save_dir();  // SAVAGEWIND_SAVE_DIR (test runs use a scratch copy), else the active save profile
+    fs->save_history = g_save_history_session && !strcmp(sub, "save_0");
     snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
     char cmd[1200];
     snprintf(cmd, sizeof cmd, "%s", fs->root);
@@ -1938,7 +3190,7 @@ SERVICE("fsp-srv", fsp_srv) {
     case 200: ipc_return_object(resp, open_romfs_storage()); break;  // OpenDataStorageByCurrentProcess
     case 202: {  // OpenDataStorageByDataId: add-on content, or system data archives (not available)
         uint64_t id = IN(uint64_t, 8), base = fs_aoc_base_id();
-        Service *aoc = id > base && id <= base + AOC_MAX ? open_aoc_storage((int)(id - base)) : NULL;
+        Service *aoc = id > base && id <= base + AOC_MAX && aoc_usable() ? open_aoc_storage((int)(id - base)) : NULL;
         if (aoc) { ipc_return_object(resp, aoc); break; }
         LOG("[fs] OpenDataStorageByDataId %llx (not available)\n", (unsigned long long)id);
         resp->result = MAKE_RESULT(2, 1001);

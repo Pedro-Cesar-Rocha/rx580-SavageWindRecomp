@@ -1,18 +1,64 @@
 // Guest address -> recompiled function lookup, and host (HLE) function registry.
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "codemods.h"
+#include "benchopt.h"
 #include "control_mem.h"
 #include "gamelib.h"
 #include "hle.h"
 #include "kernel.h"
 
+// Every function on the way from rt_dispatch to the game function tail-calls the next with the same signature (the
+// game code's: runtime/cpu.h GFN_PARAMS), so chains of indirect jumps don't grow the host stack, and hands the game
+// function the slots it was given. rt_dispatch gives them the Cpu's values (its callers stored every register first),
+// which also makes it the right call for a library of the older kind, void f(Cpu *c); rt_dispatch_r (gen.py --regabi)
+// takes them as its caller hands them. A host function (HLE, an override) is called and returns X0 from the Cpu.
+// (Windows x64: three slots, so that every argument is in a register: runtime/cpu.h GFN_PARAMS)
+#if defined(_WIN32)
+#define DARGS Cpu *c, uint64_t a0_, uint64_t a1_, uint64_t a2_
+#define DPASS c, a0_, a1_, a2_
+#define DLOAD() (a0_ = c->x[0], a1_ = c->x[1], a2_ = c->x[2])
+#else
+#define DARGS Cpu *c, uint64_t a0_, uint64_t a1_, uint64_t a2_, uint64_t a3_, uint64_t a4_
+#define DPASS c, a0_, a1_, a2_, a3_, a4_
+#define DLOAD() (a0_ = c->x[0], a1_ = c->x[1], a2_ = c->x[2], a3_ = c->sp, a4_ = c->x[19])
+#endif
+#define DGO(f) __attribute__((musttail)) return ((GuestFnR)(void (*)(void))(f))(DPASS)
+
 typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, hi; } FnTable;
-static FnTable tables[MAX_MODULES];  // one per module of the game code (runtime/gamelib.h)
+static FnTable tables[3 * MAX_MODULES + 2 * MAX_CODE_MODS];  // one per module of the game code (runtime/gamelib.h) and code mod
 static int ntables;
+
+// Bench builds (make GAMELIB_AB=1): a second build of the game code, loaded beside the first
+// (SAVAGEWIND_GAME_LIB_B, runtime/gamelib.c), and the `gamelib a|b` control command picks whose functions run. Two
+// builds are then compared in one start, on the same scene, a few seconds apart: two starts of one build differ by
+// about 3% in cycles a frame, more than most changes to the game code give. g_ab counts the switches and its lowest
+// bit is the library (0: the first). A thread's cache keys carry the count, so after a switch each entry misses once
+// and is looked up in the other library's table. Calls the game code makes directly stay inside their library: a
+// function that never returns (a thread's loop) keeps running the library it started in, what it calls through a
+// pointer follows the switch.
+#ifdef SW_GAMELIB_AB
+#include <stdatomic.h>
+static FnTable tables_b[MAX_MODULES];
+static bool have_b;
+static _Atomic uint64_t g_ab;
+#define AB_NOW() atomic_load_explicit(&g_ab, memory_order_relaxed)
+#define AB_KEY(pc, n) ((pc) ^ ((n) << 44))  // (guest addresses stay under 2^40)
+#define AB_TABLES(n) (((n) & 1) ? tables_b : tables)
+#else
+#define AB_NOW() 0ull
+#define AB_KEY(pc, n) (pc)
+#define AB_TABLES(n) tables
+#endif
+
 
 // HLE stubs live at fake addresses HLE_BASE + 16*i
 #define MAX_HLE 4096
@@ -20,9 +66,13 @@ typedef struct { const char *name; HostFn fn; } HleSlot;
 static HleSlot hle_slots[MAX_HLE];
 static int hle_count;
 
-// Overrides of recompiled guest functions (by address)
+// Overrides of recompiled guest functions (by address). Each also has a host stub (an HLE address for the same
+// function), which the PLT slots that bind the guest function hold instead of it (loader.c): game code generated
+// with gen.py --plt-direct calls a PLT slot's function directly while the slot holds that function's address, so
+// without this it never reaches the override (the sdk's call to CommandListProcessor::Process did that, and the
+// game was silent: audio.c sdk_process never took the final mix).
 #define MAX_OVERRIDE 1024
-static struct { uint64_t addr; HostFn fn; const char *name; } overrides[MAX_OVERRIDE];
+static struct { uint64_t addr; HostFn fn; const char *name; uint64_t stub; } overrides[MAX_OVERRIDE];
 static int override_count;
 
 // Host implementations registered by name (runtime/hle/*.c fill this via HLE_FUNC)
@@ -61,10 +111,22 @@ uint64_t hle_register(const char *name, HostFn fn) {
 
 void hle_override(uint64_t addr, HostFn fn, const char *name) {
     if (override_count == MAX_OVERRIDE) FATAL("too many overrides\n");
+    char stub_name[256];
+    snprintf(stub_name, sizeof stub_name, "<override %llx> %s", (unsigned long long)addr, name);
+    uint64_t stub = hle_register(stub_name, fn);
     overrides[override_count].addr = addr;
     overrides[override_count].fn = fn;
     overrides[override_count].name = name;
+    overrides[override_count].stub = stub;
     override_count++;
+    int n = loader_rebind_plt(addr, stub);
+    LOG("[hle] override %s at %llx: %d PLT slots call it\n", name, (unsigned long long)addr, n);
+}
+
+uint64_t hle_override_stub(uint64_t addr) {
+    for (int i = 0; i < override_count; i++)
+        if (overrides[i].addr == addr) return overrides[i].stub;
+    return 0;
 }
 
 static __thread uint64_t unimpl_pc;
@@ -108,40 +170,7 @@ void *hle_alloc(uint64_t size) {
     return (void *)a;
 }
 
-// Every module's functions by address in one open-addressing table: a lookup the per-thread cache misses costs a
-// probe or two, where the binary search through ~125,000 addresses took ~17 steps, most of them cache misses (with
-// dispatch_slow, ~20% of the dispatching time of the game's threads in Kakariko). An entry is the address's low 32 bits
-// (the modules span far less than 4 GB, so they tell the functions apart in [ftab_lo, ftab_hi]) and the function's
-// place in its module's table (module in the top 4 bits).
-static struct { uint32_t lo, at; } *ftab;
-static uint64_t ftab_mask, ftab_lo, ftab_hi;
-static void ftab_build(void) {
-    uint64_t total = 0;
-    ftab_lo = ~0ull, ftab_hi = 0;
-    for (int t = 0; t < ntables; t++) {
-        total += tables[t].count;
-        if (tables[t].lo < ftab_lo) ftab_lo = tables[t].lo;
-        if (tables[t].hi > ftab_hi) ftab_hi = tables[t].hi;
-    }
-    free(ftab);
-    ftab = NULL;
-    if (!total || ftab_hi - ftab_lo >= (1ull << 32) || ntables > 16) return;  // (the binary search, as before)
-    uint64_t cap = 1;
-    while (cap < total * 2) cap <<= 1;
-    ftab = calloc(cap, sizeof *ftab);
-    if (!ftab) return;
-    ftab_mask = cap - 1;
-    for (int t = 0; t < ntables; t++)
-        for (uint64_t i = 0; i < tables[t].count; i++) {
-            uint64_t a = tables[t].addrs[i];
-            if ((uint32_t)a == 0 || i >= (1u << 28)) { free(ftab); ftab = NULL; return; }
-            uint64_t h = ((a >> 2) * 0x9E3779B97F4A7C15ull) >> 20 & ftab_mask;
-            while (ftab[h].lo) h = (h + 1) & ftab_mask;
-            ftab[h].lo = (uint32_t)a;
-            ftab[h].at = (uint32_t)t << 28 | (uint32_t)i;
-        }
-}
-
+static void dispatch_hash_build(unsigned set, const void *tb);
 void dispatch_init(void) {  // (after gamelib_load)
     const GameLibTables *g = gamelib_tables();
     ntables = 0;
@@ -150,22 +179,59 @@ void dispatch_init(void) {  // (after gamelib_load)
         uint64_t n = *m->count;
         if (n) tables[ntables++] = (FnTable){m->addrs, m->fns, n, m->addrs[0], m->addrs[n - 1]};
     }
-    ftab_build();
+    const GameLibModule *m;
+    for (int i = 0; codemods_get(i, NULL, NULL, &m); i++) {
+        uint64_t n = *m->count;
+        if (n) tables[ntables++] = (FnTable){m->addrs, m->fns, n, m->addrs[0], m->addrs[n - 1]};
+    }
+    const uint64_t *addrs;
+    const GuestFn *fns;
+    uint64_t count;
+    for (int i = 0; codemods_extra(i, &addrs, &fns, &count); i++)
+        if (count) tables[ntables++] = (FnTable){addrs, fns, count, addrs[0], addrs[count - 1]};
+    extern uintptr_t dispatch_fn_base;
+    if (ntables) dispatch_fn_base = (uintptr_t)tables[0].fns[0];
+    dispatch_hash_build(0, tables);
+#ifdef SW_GAMELIB_AB
+    extern const GameLibTables *gamelib_tables_b(void);  // runtime/gamelib.c
+    const GameLibTables *b = gamelib_tables_b();
+    int k = 0;
+    have_b = b && *b->nmodules == *g->nmodules;
+    for (uint32_t i = 0; have_b && i < *b->nmodules && i < MAX_MODULES; i++) {
+        const GameLibModule *m = &b->modules[i];
+        uint64_t n = *m->count;
+        if (!n) continue;
+        if (k >= ntables || n != tables[k].count || memcmp(m->addrs, tables[k].addrs, n * sizeof *m->addrs)) have_b = false;
+        else tables_b[k++] = (FnTable){m->addrs, m->fns, n, m->addrs[0], m->addrs[n - 1]};
+    }
+    if (have_b && k != ntables) have_b = false;
+    if (have_b) dispatch_hash_build(1, tables_b);
+    if (b) LOG("[gamelib] second library: %s\n", have_b ? "the same functions, ready (gamelib b)" : "its functions are not the first one's: not used");
+#endif
 }
 
-GuestFn dispatch_lookup(uint64_t addr) {
-    if (ftab) {
-        if (addr < ftab_lo || addr > ftab_hi || !(uint32_t)addr) return NULL;
-        for (uint64_t h = ((addr >> 2) * 0x9E3779B97F4A7C15ull) >> 20 & ftab_mask; ftab[h].lo; h = (h + 1) & ftab_mask)
-            if (ftab[h].lo == (uint32_t)addr) {
-                const FnTable *ft = &tables[ftab[h].at >> 28];
-                uint32_t i = ftab[h].at & 0x0FFFFFFF;
-                if (ft->addrs[i] == addr) return ft->fns[i];
-            }
-        return NULL;
-    }
+// (bench builds) Which library's functions run: 0 the first, 1 the second; -1 when there is no second one.
+int dispatch_gamelib(void) {
+#ifdef SW_GAMELIB_AB
+    if (have_b) return (int)(AB_NOW() & 1);
+#endif
+    return -1;
+}
+
+// (bench builds) Picks the library. Called from the control commands only (one at a time, on the presenting thread).
+bool dispatch_gamelib_set(int second) {
+#ifdef SW_GAMELIB_AB
+    if (!have_b) return !second;
+    if ((int)(AB_NOW() & 1) != (second != 0)) atomic_fetch_add_explicit(&g_ab, 1, memory_order_relaxed);
+    return true;
+#else
+    return !second;
+#endif
+}
+
+static GuestFn lookup_in(const FnTable *tb, uint64_t addr) {
     for (int t = 0; t < ntables; t++) {
-        FnTable *ft = &tables[t];
+        const FnTable *ft = &tb[t];
         if (addr < ft->lo || addr > ft->hi) continue;
         uint64_t lo = 0, hi = ft->count;
         while (lo < hi) {
@@ -178,85 +244,295 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return NULL;
 }
 
-// Each thread's cache in front of the table: 4096 sets of two (the latest in the first), one 32-byte pair per set.
-// One way of 4096 conflicted: thousands of virtual call targets a frame in the open world.
-#define DCACHE 4096
-typedef struct { uint64_t addr; GuestFn fn; } DEnt;
-static __thread DEnt dcache[DCACHE][2] __attribute__((aligned(32)));
+// The recompiled function a host address is in (the thread dump: runtime/sampler.c sampler_thread_where): an index of
+// every function's host address, sorted once. pc 0 only builds it. false: not in a recompiled function.
+typedef struct { uintptr_t host; uint64_t guest; } HostIndexEntry;
+static HostIndexEntry *host_index;
+static size_t host_count;
+static int host_fn_cmp(const void *a, const void *b) {
+    uintptr_t x = ((const HostIndexEntry *)a)->host, y = ((const HostIndexEntry *)b)->host;
+    return x < y ? -1 : x > y;
+}
+bool dispatch_host_fn(uintptr_t pc, uint64_t *guest, uintptr_t *off) {
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&m);
+    if (!host_index) {
+        size_t n = 0;
+        for (int t = 0; t < ntables; t++) n += tables[t].count;
+        host_index = n ? malloc(n * sizeof *host_index) : NULL;
+        for (int t = 0; host_index && t < ntables; t++)
+            for (uint64_t k = 0; k < tables[t].count; k++)
+                host_index[host_count++] = (HostIndexEntry){(uintptr_t)tables[t].fns[k], tables[t].addrs[k]};
+        if (host_index) qsort(host_index, host_count, sizeof *host_index, host_fn_cmp);
+    }
+    pthread_mutex_unlock(&m);
+    if (!pc || !host_count || pc < host_index[0].host) return false;
+    size_t lo = 0, hi = host_count;
+    while (hi - lo > 1) {
+        size_t mid = (lo + hi) / 2;
+        if (host_index[mid].host <= pc) lo = mid;
+        else hi = mid;
+    }
+    if (pc - host_index[lo].host > (1u << 20)) return false;  // (past the last function: the runtime's own code)
+    *guest = host_index[lo].guest, *off = pc - host_index[lo].host;
+    return true;
+}
 
-static GuestFn dispatch_slow(Cpu *c) {
+GuestFn dispatch_lookup(uint64_t addr) { return lookup_in(AB_TABLES(AB_NOW()), addr); }
+
+// Small direct-mapped cache in front of the binary search (dispatch_old: dispatch_lean 0, cpuopts bit 1024 off)
+#define DCACHE 4096
+typedef struct { uint64_t addr; GuestFn fn; } DEntry;
+static __thread DEntry dcache[DCACHE];
+
+// What a call to c->pc runs, found the slow way. *kind: 0 one of the game code's functions (cacheable), 1 a host
+// function (HLE) with a fixed target (every call still passes the unwind point; only cpuopts bit 1024's table keeps
+// these), 2 not to be cached (an HLE stub without an implementation, an override: looked up at every call, as they
+// always were). hashed: dispatch_lean's hash table of the game's functions before the binary search.
+static GuestFn hash_find(unsigned set, uint64_t pc);
+static GuestFn dispatch_find(Cpu *c, uint64_t ab, int *kind, bool hashed) {
     uint64_t pc = c->pc;
+    *kind = 2;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
-        rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
+        rt_unwind_point();  // (an HLE call is a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].fn) return hle_slots[i].fn;
+            if (hle_slots[i].fn) { *kind = 1; return hle_slots[i].fn; }
             unimpl_pc = pc;
+            *kind = 2;
             return hle_unimplemented;
         }
     }
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == pc) return overrides[i].fn;
-    GuestFn f = dispatch_lookup(pc);
+    GuestFn f = codemods_resolve(pc);  // (a hook's way back to the function it took over)
+    if (!f && hashed) f = hash_find((unsigned)(ab & 1), pc);
+    if (!f) f = lookup_in(AB_TABLES(ab), pc);
     if (!f) {
         uint64_t off;
         const char *s = loader_symbol_at(c->x[30], &off);
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    dcache[h][1] = dcache[h][0];
-    dcache[h][0] = (DEnt){pc, f};
+    *kind = 0;
     return f;
 }
 
-// The rare ways on, each a function of its own: rt_dispatch's usual way (the cache's answer) then calls nothing, so it
-// has no frame to set up and take down (with them inlined it saved and restored five registers and moved the stack
-// on every indirect call the game makes: rt_dispatch was ~5% of the game threads' time in Kakariko).
-__attribute__((noinline, cold)) static void dispatch_miss(Cpu *c) {
-    GuestFn f = dispatch_slow(c);
-    __attribute__((musttail)) return f(c);
-}
-__attribute__((noinline, cold)) static void dispatch_preempt(Cpu *c) {
-    kernel_preempt(c->thread);
-    unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
-    GuestFn f = dcache[h][0].addr == c->pc ? dcache[h][0].fn : dcache[h][1].addr == c->pc ? dcache[h][1].fn : dispatch_slow(c);
-    __attribute__((musttail)) return f(c);
+static GuestFn dispatch_slow(Cpu *c, bool *gamep) {
+    uint64_t ab = AB_NOW();  // (read once: the function and its cache key are the same library's)
+    int kind;
+    GuestFn f = dispatch_find(c, ab, &kind, false);
+    *gamep = kind == 0;
+    if (kind == 0) {  // (HLE calls aren't cached here, so every one passes the unwind point)
+        unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
+        dcache[h].addr = AB_KEY(c->pc, ab);
+        dcache[h].fn = f;
+    }
+    return f;
 }
 
-// Always tail-calls, so chains of indirect jumps don't grow the host stack.
-void rt_dispatch(Cpu *c) {
+// The path as it was (benchopt.h dispatch_lean 0, cpuopts bit 1024 off). Always tail-calls a game function, so chains
+// of indirect jumps don't grow the host stack.
+__attribute__((noinline)) static uint64_t dispatch_old(DARGS) {
     KThread *t = c->thread;  // (a better thread waiting for this one's core gets it: kernel.c kernel_preempt)
-    uint64_t pc = c->pc;
-    // An HLE function (NVN, the SDK's): never in the cache, as each call is a reboot's safe point - taken here without a
-    // call (a stop, or a better thread waiting for the core, goes the slow way). ~50,000 a frame in the open world, most
-    // from the threads recording NVN command buffers.
-    if (pc - HLE_BASE < HLE_SIZE && !__builtin_expect(g_rt_unwind, 0)) {
-        uint64_t i = (pc - HLE_BASE) / 16;
-        if (i < (uint64_t)hle_count && hle_slots[i].fn && !(t && t->core_held >= 0 && g_core_best_wait[t->core_held].v < t->prio)) {
-            GuestFn f = hle_slots[i].fn;
-            __attribute__((musttail)) return f(c);
+    if (t && t->core_held >= 0 && __builtin_expect(g_core_best_wait[t->core_held].v < t->prio, 0)) kernel_preempt(t);
+    unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
+    if (dcache[h].addr == AB_KEY(c->pc, AB_NOW())) DGO(dcache[h].fn);
+    bool game;
+    GuestFn f = dispatch_slow(c, &game);
+    if (!game) { f(c); return c->x[0]; }
+    DGO(f);
+}
+
+// The lean path (benchopt.h dispatch_lean, on by default). On a Steam Deck rt_dispatch was 9.5% of the game's main
+// thread and 6% of all the process's CPU time, and inside it: 39% the load of the cache entry (16 bytes each, 64 KB a
+// thread: twice the L1 data cache), 13% the two loads of the core hand-over check (g_core_best_wait is written by
+// the other game threads), 9% the pushes and pops of a stack frame only the miss path needs. So:
+//   - an entry is 8 bytes: the address as its offset in the guest's code range, the function as its offset from the
+//     first one (32 KB a thread, twice as many entries per cache line);
+//   - every way out is a tail call, so the hit path has no frame;
+//   - a miss finds the function in a hash table of all of them (one probe, 4 MB, shared) instead of a binary search
+//     over 180,000 addresses: measured, that search was 3.8% of the main thread;
+//   - dispatch_lean above 1 runs the hand-over check only every that many calls of a thread. Measured at 16 it took
+//     5% of the main thread's instructions away and 1.5% of the frame rate with them (a better thread waits for its
+//     core): the default is 1, the check at every call as before.
+typedef struct { uint32_t key; int32_t off; } DLean;  // key: pc - GUEST_CODE_LO + 1 (0: empty); off: fn - fn_base
+#define GUEST_CODE_LO 0x7000000000ull
+#ifdef SW_GAMELIB_AB
+#define DLEAN_SETS 2  // (one cache per library: nothing to forget at a switch)
+#define DLEAN_SET(ab) ((ab) & 1)
+#else
+#define DLEAN_SETS 1
+#define DLEAN_SET(ab) 0
+#endif
+// (16384 entries a set instead of 4096 measured no gain: 2026-11-20, Kakariko and castle, in one start)
+#define DMASK (DCACHE - 1)
+static __thread DLean dlean[DLEAN_SETS][DCACHE];
+static __thread int disp_left;  // calls of this thread until its next hand-over check
+uintptr_t dispatch_fn_base;     // (dispatch_init: the first function of the game code)
+#define fn_base dispatch_fn_base
+
+// Every function of the game code by address, open addressing: key (pc - GUEST_CODE_LO) / 4 + 1 (0: empty).
+#define HBITS 19
+static DLean *htab[2];  // (one per library; NULL: not built, the binary search answers)
+
+static void hash_build(unsigned set, const FnTable *tb);
+static void dispatch_hash_build(unsigned set, const void *tb) { hash_build(set, tb); }
+static void hash_build(unsigned set, const FnTable *tb) {
+    free(htab[set]);
+    htab[set] = NULL;
+    uint64_t total = 0;
+    for (int t = 0; t < ntables; t++) total += tb[t].count;
+    if (!fn_base || total > (1u << HBITS) * 3 / 4) return;
+    DLean *h = calloc((size_t)1 << HBITS, sizeof *h);
+    if (!h) return;
+    for (int t = 0; t < ntables; t++)
+        for (uint64_t i = 0; i < tb[t].count; i++) {
+            uint64_t d = tb[t].addrs[i] - GUEST_CODE_LO;
+            intptr_t off = (intptr_t)((uintptr_t)tb[t].fns[i] - fn_base);
+            if ((d & 3) || (d >> 2) + 1 > UINT32_MAX || off != (int32_t)off) { free(h); return; }  // (not built: the search)
+            uint32_t key = (uint32_t)(d >> 2) + 1, k = (key * 0x9E3779B1u) >> (32 - HBITS);
+            while (h[k].key) k = (k + 1) & ((1u << HBITS) - 1);
+            h[k].key = key, h[k].off = (int32_t)off;
         }
+    htab[set] = h;
+}
+
+static GuestFn hash_find(unsigned set, uint64_t pc) {
+    const DLean *h = htab[set];
+    uint64_t d = pc - GUEST_CODE_LO;
+    if (!h || (d & 3) || (d >> 2) + 1 > UINT32_MAX) return NULL;
+    uint32_t key = (uint32_t)(d >> 2) + 1;
+    for (uint32_t k = (key * 0x9E3779B1u) >> (32 - HBITS);; k = (k + 1) & ((1u << HBITS) - 1)) {
+        if (h[k].key == key) return (GuestFn)(fn_base + (intptr_t)h[k].off);
+        if (!h[k].key) return NULL;
     }
-    if (t && t->core_held >= 0 && __builtin_expect(g_core_best_wait[t->core_held].v < t->prio, 0))
-        __attribute__((musttail)) return dispatch_preempt(c);
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    const DEnt *e = dcache[h];
-    if (__builtin_expect(e[0].addr == pc, 1)) {
-        GuestFn f = e[0].fn;
-        __attribute__((musttail)) return f(c);
+}
+
+__attribute__((noinline)) static uint64_t lean_miss(DARGS) {
+    uint64_t ab = AB_NOW();
+    int kind;
+    GuestFn f = dispatch_find(c, ab, &kind, true);
+    bool game = kind == 0;
+    uint64_t d = c->pc - GUEST_CODE_LO;
+    intptr_t off = (intptr_t)((uintptr_t)f - fn_base);
+    if (game && d + 1 <= UINT32_MAX && off == (int32_t)off) {
+        DLean *e = &dlean[DLEAN_SET(ab)][(unsigned)(d >> 2) & DMASK];
+        e->off = (int32_t)off;
+        e->key = (uint32_t)(d + 1);
     }
-    if (e[1].addr == pc) {
-        GuestFn f = e[1].fn;
-        __attribute__((musttail)) return f(c);
+    if (!game) { f(c); return c->x[0]; }
+    DGO(f);
+}
+
+__attribute__((noinline)) static uint64_t lean_go(DARGS) {
+    uint64_t d = c->pc - GUEST_CODE_LO;
+    DLean e = dlean[DLEAN_SET(AB_NOW())][(unsigned)(d >> 2) & DMASK];
+    if (__builtin_expect((uint64_t)e.key == d + 1, 1)) DGO(fn_base + (intptr_t)e.off);
+    __attribute__((musttail)) return lean_miss(DPASS);
+}
+
+__attribute__((noinline)) static uint64_t lean_check(DARGS) {
+    int every = OPT_VAL(DISPATCH_LEAN);
+    disp_left = every > 0 ? every : 1;
+    KThread *t = c->thread;
+    if (t && t->core_held >= 0 && g_core_best_wait[t->core_held].v < t->prio) kernel_preempt(t);
+    __attribute__((musttail)) return lean_go(DPASS);
+}
+
+__attribute__((noinline)) static uint64_t lean_yield(DARGS) {
+    if (c->thread) kernel_preempt(c->thread);  // (it checks again whether a better thread waits)
+    __attribute__((musttail)) return lean_go(DPASS);
+}
+
+// cpuopts bit 1024 (Beta 1, PR #989), the new body: the thread's table is found through its KThread (already read for the preemption check), not through
+// the thread-local storage (on Windows: the TLS index, the thread block's slot table, the slot, then the table),
+// holds host (HLE) targets too (the entry's address with bit 0 set; every call of one still passes the unwind point, which
+// only does something while g_rt_unwind is set: then the slow path takes it), and every path that is not a hit is out of
+// line, so that a hit needs no stack frame (the old body pushed 5 registers and took 0x40 bytes of stack before its first
+// compare). A Cpu without a thread (a host thread calling guest code) takes the old body.
+// Beta 1 wrote it for rt_dispatch's old signature; here it takes this file's (DARGS), so a host target is called and X0
+// returned from the Cpu, as in dispatch_old, and is never a tail call: a hit on one goes through dispatch_fast_slow,
+// which passes the unwind point. A game entry's key carries the library switch count in bench builds (AB_KEY), as
+// dcache's. It runs only where dispatch_lean is 0 (benchopt.h): dispatch_lean's own cache is the Deck's path, and no
+// call goes through both.
+static __attribute__((noinline, cold)) uint64_t dispatch_fast_slow(DARGS) {
+    KThread *t = c->thread;
+    if (t->core_held >= 0 && g_core_best_wait[t->core_held].v < t->prio) kernel_preempt(t);
+    uint64_t pc = c->pc, ab = AB_NOW();
+    DEntry *tab = (DEntry *)t->dcache;
+    if (!tab) tab = t->dcache = calloc(DCACHE, sizeof(DEntry));  // (NULL when out of memory: nothing is cached)
+    DEntry *e = tab ? &tab[(pc >> 2) & (DCACHE - 1)] : NULL;
+    if (e && e->addr == AB_KEY(pc, ab)) DGO(e->fn);
+    if (e && e->addr == (pc | 1)) {  // (an HLE target)
+        rt_unwind_point();
+        e->fn(c);
+        return c->x[0];
     }
-    __attribute__((musttail)) return dispatch_miss(c);
+    int kind;
+    GuestFn f = dispatch_find(c, ab, &kind, false);
+    if (e && kind <= 1 && !(pc & 1)) {  // (an odd pc is never cached: its address would read as an even pc's host tag)
+        e->addr = kind ? pc | 1 : AB_KEY(pc, ab);
+        e->fn = f;
+    }
+    if (kind) { f(c); return c->x[0]; }
+    DGO(f);
+}
+
+static __attribute__((noinline)) uint64_t dispatch_fast(DARGS) {
+    KThread *t = c->thread;
+    if (__builtin_expect(!t, 0)) __attribute__((musttail)) return dispatch_old(DPASS);
+    if (__builtin_expect(t->core_held >= 0 && g_core_best_wait[t->core_held].v < t->prio, 0))
+        __attribute__((musttail)) return dispatch_fast_slow(DPASS);
+    DEntry *tab = (DEntry *)t->dcache;
+    if (__builtin_expect(!tab, 0)) __attribute__((musttail)) return dispatch_fast_slow(DPASS);
+    uint64_t pc = c->pc;
+    DEntry *e = &tab[(pc >> 2) & (DCACHE - 1)];
+    if (__builtin_expect(e->addr == AB_KEY(pc, AB_NOW()), 1)) DGO(e->fn);
+    __attribute__((musttail)) return dispatch_fast_slow(DPASS);  // (a miss, or a host target)
+}
+
+volatile int g_opt_dispatch_fast;  // (exec.c: cpuopts bit 1024)
+
+// dispatch_lean 0 (the path as it was, or with cpuopts bit 1024 Beta 1's per-thread table) and above 1 (the
+// hand-over check only every that many calls)
+__attribute__((noinline)) static uint64_t dispatch_other(DARGS) {
+    if (!OPT_VAL(DISPATCH_LEAN)) {
+        if (g_opt_dispatch_fast) __attribute__((musttail)) return dispatch_fast(DPASS);
+        __attribute__((musttail)) return dispatch_old(DPASS);
+    }
+    if (--disp_left <= 0) __attribute__((musttail)) return lean_check(DPASS);
+    __attribute__((musttail)) return lean_go(DPASS);
+}
+
+// Always tail-calls a game function, so chains of indirect jumps don't grow the host stack. A better thread waiting
+// for this one's core gets it first (kernel.c kernel_preempt): benchopt dispatch_hand reads that from the flag the
+// kernel keeps in the Cpu (preempt, as generated loops do), else from the thread and its core's shared entry as before.
+#define DISPATCH_BODY                                                                                                 \
+    if (__builtin_expect(OPT_VAL(DISPATCH_LEAN) != 1, 0)) __attribute__((musttail)) return dispatch_other(DPASS);    \
+    if (OPT_VAL(DISPATCH_HAND)) {                                                                                     \
+        if (__builtin_expect(c->preempt, 0)) __attribute__((musttail)) return lean_yield(DPASS);                    \
+    } else {                                                                                                          \
+        KThread *t = c->thread;                                                                                       \
+        if (__builtin_expect(t && t->core_held >= 0 && g_core_best_wait[t->core_held].v < t->prio, 0))                \
+            __attribute__((musttail)) return lean_yield(DPASS);                                                       \
+    }                                                                                                                 \
+    uint64_t d = c->pc - GUEST_CODE_LO;                                                                               \
+    DLean e = dlean[DLEAN_SET(AB_NOW())][(unsigned)(d >> 2) & DMASK];                                                 \
+    if (__builtin_expect((uint64_t)e.key == d + 1, 1)) DGO(fn_base + (intptr_t)e.off);                               \
+    __attribute__((musttail)) return lean_miss(DPASS);
+uint64_t rt_dispatch(DARGS) {
+    DLOAD();  // (REGABI_CPU)
+    DISPATCH_BODY
+}
+uint64_t rt_dispatch_r(DARGS) {
+    DISPATCH_BODY
 }
 
 void guest_call(Cpu *c, uint64_t addr) {
     uint64_t lr = c->x[30];
     c->x[30] = 0;
     c->pc = addr;
-    rt_dispatch(c);
+    RT_DISPATCH(c);
     c->x[30] = lr;
 }
 
@@ -301,11 +577,34 @@ static const char *host_sym(uint64_t pc, uint64_t *offset) {
 }
 
 void (*rt_crash_note)(void);
+void (*rt_setup_crash_note)(void);
 
-void rt_fatal_trace(void) {
+uint64_t rt_log_bytes;  // what rt_log has taken this run (rt.h RT_LOG_CAP)
+
+void rt_log_capped(void) {
+    fprintf(stderr, "[log] this log reached %llu MB: later lines are left out until the next start, crash reports "
+                    "still come through\n", (unsigned long long)(RT_LOG_CAP >> 20));
+}
+
+static void fatal_claim(void) {
+    static atomic_flag reporting = ATOMIC_FLAG_INIT;
+    static __thread volatile sig_atomic_t entered;
+    // Mark entry before claiming: a fault during the claim must not park this thread behind itself.
+    if (entered) { signal(SIGABRT, SIG_DFL); abort(); }
+    entered = 1;
+    if (atomic_flag_test_and_set(&reporting)) {
+        fprintf(stderr, "FATAL: another fault on thread %llu while reporting the first one\n",
+                (unsigned long long)(uintptr_t)pthread_self());
+        for (;;) plat_wait_until_ns(plat_now_ns() + 1000000000ull);
+    }
+}
+
+static void fatal_trace(void) __attribute__((noreturn));
+static void fatal_trace(void) {
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
     if (rt_crash_note) rt_crash_note();
+    if (rt_setup_crash_note) rt_setup_crash_note();
     Cpu *c = kernel_current_cpu();
     if (c) {
         fprintf(stderr, "guest: sp=%llx lr=%llx\n", c->sp, c->x[30]);
@@ -331,16 +630,46 @@ void rt_fatal_trace(void) {
                 continue;
             fprintf(stderr, "  x%d -> %llx\n", i, (unsigned long long)w);
         }
+        // The objects the callee-saved registers hold, 0x80 bytes each from their address: a pointer read from one of
+        // them can be garbage (#1805: 0xbfe8c244 in an effect holder, a float where its effect pointer was), and
+        // whether the rest of the object is whole or another object's memory tells a stray write from a stale object.
+        for (int i = 19; i < 29; i++) {
+            uint64_t p = c->x[i], w[16];
+            bool seen = false;
+            for (int j = 19; j < i; j++) seen |= c->x[j] == p;
+            if (seen || (p & 7) || p < HEAP_BASE || !control_mem_peek(p, w, sizeof w)) continue;
+            fprintf(stderr, "  [x%d]", i);
+            for (int k = 0; k < 16; k++) fprintf(stderr, "%s%llx", k == 8 ? "\n       " : " ", (unsigned long long)w[k]);
+            fprintf(stderr, "\n");
+        }
     }
     extern int fs_recent_files(const char **out, int max);  // runtime/services/fs.c
     const char *files[8];
     int nfiles = fs_recent_files(files, 8);
     if (nfiles) fprintf(stderr, "last RomFS files read (newest last):\n");
     for (int i = 0; i < nfiles; i++) fprintf(stderr, "  %s\n", files[i]);
+    extern const char *fs_damaged_note(void);  // runtime/services/fs.c (a known bad dump's file read just before)
+    const char *damaged = fs_damaged_note();
+    if (damaged) fprintf(stderr, "FATAL: %s\n", damaged);  // (the line plat_fatal_notice shows)
+    { extern void gfc_recent_report(void); gfc_recent_report(); }
     plat_fatal_notice();
     // our crash handler also catches SIGABRT: without this abort() re-entered it forever (a 5 GB log)
     signal(SIGABRT, SIG_DFL);
     abort();
+}
+
+void rt_fatal_trace(void) {
+    fatal_claim();
+    fatal_trace();
+}
+
+void rt_fatal(const char *fmt, ...) {
+    fatal_claim();
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fatal_trace();
 }
 
 void rt_udf(Cpu *c, uint64_t pc) {
@@ -482,12 +811,13 @@ bool rt_fault_watch(uint64_t fa, uint64_t pc) {
 }
 
 void rt_fault_report(const char *what, uint64_t fa, uint64_t pc, uint64_t lr) {
+    fatal_claim();
     uint64_t po = 0, lo = 0;
     const char *ps = host_sym(pc, &po), *ls = host_sym(lr, &lo);
     fprintf(stderr, "\n*** %s accessing %#llx\n    host pc %llx (%s+%llx)\n    host lr %llx (%s)\n", what,
             (unsigned long long)fa, (unsigned long long)pc, ps ? ps : "?", (unsigned long long)po,
             (unsigned long long)lr, ls ? ls : "?");
-    rt_fatal_trace();
+    fatal_trace();
 }
 
 void crash_handler_install(void) { plat_crash_handler_install(); }

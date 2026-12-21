@@ -20,6 +20,8 @@ uint64_t plat_now_ns(void){return 1000000000;}
 void plat_accessibility_shortcuts(bool allow) { (void)allow; }
 #include "game_sites.h"
 GameSites g_site;  // (no game: runtime/hle/bindings.c finds no HUD prompt)
+const char *g_game_version;  // (no game: bow_drawn is false)
+uint64_t g_heap_max;
 Cpu *kernel_current_cpu(void){abort();}
 void vibration_update(SDL_Gamepad *p,bool f){(void)p;(void)f;abort();}
 void vibration_pad_closed(SDL_Gamepad *p){(void)p;}
@@ -44,6 +46,8 @@ void watch_arm(void){abort();}
 bool menu_input_captured(void){return captured;}
 bool framepace_menu_ui(void){return paused;}
 bool framepace_title_ui(void){return false;}
+bool framepace_dialogue_ui(void){return false;}
+bool framepace_in_event(void){return false;}
 // (the control endpoint and the DSU poll: off here; no controller, so no dual-stick)
 bool control_enabled(void){return false;}
 bool control_fly_toggle(void){abort();}
@@ -52,6 +56,7 @@ void control_fly_wheel(float n){(void)n;abort();}
 bool freecam_active(void) { return false; }
 void freecam_toggle(void) { abort(); }
 void freecam_key(int scancode, bool down) { (void)scancode; (void)down; abort(); }
+void freecam_pad_buttons(uint32_t buttons) { (void)buttons; }  // (camera path keys: off with the free camera)
 void freecam_mouse(float dx, float dy) { (void)dx; (void)dy; abort(); }
 void freecam_pad(float lx, float ly, float rx, float ry, float up, float down, bool fast, bool slow) {
     (void)lx; (void)ly; (void)rx; (void)ry; (void)up; (void)down; (void)fast; (void)slow;
@@ -59,6 +64,7 @@ void freecam_pad(float lx, float ly, float rx, float ry, float up, float down, b
 void control_input_frame(uint64_t f){(void)f;}
 void control_input_apply(uint64_t *b,int32_t *lx,int32_t *ly,int32_t *rx,int32_t *ry){(void)b;(void)lx;(void)ly;(void)rx;(void)ry;}
 bool motion_has_sensors(void){return false;}
+bool motion_turning(void){return false;}
 void motion_dualstick(float lx,float ly,float rx,float ry,double dt,bool r){(void)lx;(void)ly;(void)rx;(void)ry;(void)dt;(void)r;abort();}
 void motion_poll(void){}
 uint64_t renderer_present_count(void){return 0;}
@@ -89,3 +95,9 @@ int main(void){
 }
 
 void photo_pad(uint32_t buttons) { (void)buttons; }
+uint64_t quick_replace_buttons(uint64_t b) { return b; }
+void tilinkbeats_input(uint64_t *b, int32_t *rx, int32_t *ry, bool p, uint64_t r, uint64_t l, uint64_t rt) { (void)b, (void)rx, (void)ry, (void)p, (void)r, (void)l, (void)rt; }
+bool tilinkbeats_wheel(float notches) { (void)notches; return false; }
+bool tilinkbeats_key(int key) { (void)key; return false; }
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}

@@ -9,6 +9,7 @@
 #endif
 
 #include "cpu.h"
+#include "simd.h"  // (the portable lowering under test; cpu.h leaves it out on AArch64)
 
 extern GuestFn tests[];
 extern int ntests;
@@ -23,7 +24,8 @@ void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) { (void)c; (void)imm; (void)pc; a
 void rt_udf(Cpu *c, uint64_t pc) { (void)c; (void)pc; abort(); }
 uint64_t rt_ticks(void) { return 0; }
 volatile int g_fnprof;
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)addr; (void)lr; (void)x0; }
+uint8_t g_fnhook[FNHOOK_SIZE];
+int fnprof_hit(Cpu *c, uint64_t addr) { (void)c; (void)addr; return 0; }
 
 static void *map_at(uint64_t addr, size_t len) {
 #ifdef _WIN32
@@ -79,7 +81,11 @@ int main(int argc, char **argv) {
         memcpy(c.x, in.x, sizeof c.x);
         c.sp = in.sp;
         c.nzcv = in.nzcv;
+#if defined(SIMD_ASM) && defined(__aarch64__)
+        rt_set_fpcr(in.fpcr);  // (--simd asm: the guest's FP/SIMD runs on the host's, as in the game on AArch64)
+#else
         rt_fpcr_write(&c, in.fpcr);  // (x86-64: FZ is MXCSR's DAZ / FTZ, as in the game)
+#endif
         memcpy(c.v, in.v, sizeof c.v);
         c.excl_addr = ~0ull;
         tests[in.k](&c);

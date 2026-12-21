@@ -4,12 +4,20 @@
 #include <assert.h>
 #include <stdio.h>
 
+#include "game_sites.h"
 #include "input_bind.h"
+bool input_pad_id_sensor_only(SDL_JoystickID id) { (void)id; return false; }  // (runtime/hle/input.c)
+bool input_toggle_sprint_action(bool held) { return held; }  // (runtime/hle/input.c)
 
+GameSites g_site;  // (no game: the HUD prompt check finds no screens)
 static uint64_t now;
 Uint64 SDL_GetTicks(void) { return now; }
 int input_pad_family(void) { return 1; }
 bool settings_steam_deck(void) { return false; }
+bool framepace_dialogue_ui(void) { return false; }
+bool input_cam_live(void) { return false; }
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 
 // Model the held state on the other side of the same event routing as the window loop. No window or controller.
 static bool held;
@@ -96,6 +104,20 @@ int main(void) {
     bind_capture_begin(BIND_DEV_KEY,BIND_GYRO_CENTER);
     e.key.scancode=SDL_SCANCODE_H;assert(bind_capture_event(&e));
     assert(g_bind_key[BIND_GYRO_CENTER]==SDL_SCANCODE_H&&g_bind_key[BIND_RS_UP]==camera_up);
+
+    // Console defaults to the key left of 1, can be rebound, and frees its old key for other bindings once moved
+    // (#1020). Bound to F12, the key left of 1 is no longer the console's (#1402: it opened it as well).
+    assert(g_bind_key[BIND_CONSOLE] == SDL_SCANCODE_GRAVE && !bind_pad_slot(BIND_CONSOLE));
+    bind_capture_begin(BIND_DEV_KEY, BIND_CONSOLE);
+    e = (SDL_Event){0}; e.type = SDL_EVENT_KEY_DOWN; e.key.scancode = SDL_SCANCODE_F12;
+    assert(bind_capture_event(&e));
+    assert(g_bind_key[BIND_CONSOLE] == SDL_SCANCODE_F12);
+    bind_capture_begin(BIND_DEV_KEY, BIND_WALK);
+    e.key.scancode = SDL_SCANCODE_GRAVE;
+    assert(bind_capture_event(&e));
+    assert(g_bind_key[BIND_WALK] == SDL_SCANCODE_GRAVE);
+    bind_reset(BIND_DEV_KEY);
+
     puts("binding capture: confirm releases, assignments, cancellation and timeout passed");
     return 0;
 }

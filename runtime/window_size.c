@@ -28,6 +28,7 @@ static const WinSize k_sizes[] = {
     {640, 360}, {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},  // 16:9
     {5120, 2880}, {7680, 4320},
     {1280, 540}, {1708, 720}, {1920, 810}, {2134, 900}, {2560, 1080}, {3440, 1440}, {3840, 1600}, // 21:9
+    {3840, 1080}, {5120, 1440}, {7680, 2160},                                             // 32:9
     {1280, 800}, {1680, 1050}, {1920, 1200}, {2560, 1600},                               // 16:10
     {640, 480}, {800, 600}, {1024, 768}, {1280, 1024}, {1600, 1200},                     // 4:3, 5:4
 };
@@ -47,7 +48,7 @@ static int g_ndisp;
 
 static bool same(WinSize a, WinSize b) { return a.w == b.w && a.h == b.h; }
 
-// 0 16:9, 1 21:9, 2 16:10, 3 4:3, 4 5:4, 5 another shape
+// 0 16:9, 1 21:9, 2 16:10, 3 4:3, 4 5:4, 5 32:9, 6 another shape
 static int shape(int w, int h) {
     double r = h > 0 ? (double)w / h : 0;
     if (fabs(r - 16.0 / 9.0) < 0.02) return 0;
@@ -55,18 +56,19 @@ static int shape(int w, int h) {
     if (fabs(r - 1.6) < 0.02) return 2;
     if (fabs(r - 4.0 / 3.0) < 0.02) return 3;
     if (fabs(r - 1.25) < 0.02) return 4;
-    return 5;
+    if (r >= 3.5 && r <= 3.62) return 5;  // 32:9 (32:9 = 3.556)
+    return 6;
 }
 
 const char *winsize_aspect(int w, int h) {
-    static const char *const names[] = {"16:9", "21:9", "16:10", "4:3", "5:4"};
+    static const char *const names[] = {"16:9", "21:9", "16:10", "4:3", "5:4", "32:9"};
     int s = shape(w, h);
-    return s < 5 ? names[s] : NULL;
+    return s < 6 ? names[s] : NULL;
 }
 
 static int group(WinSize s) {  // (4:3 and 5:4 together)
     int k = shape(s.w, s.h);
-    return k == 4 ? 3 : k == 5 ? 4 : k;
+    return k == 4 ? 3 : k;
 }
 
 static int cmp(const void *a, const void *b) {
@@ -94,6 +96,14 @@ int winsize_list(WinSize *out, bool fullscreen) {
         out[n++] = s;
     }
     if (!have_desk) out[n++] = desk;
+    if (g_settings.window_w >= 320 && g_settings.window_h >= 240 && g_settings.window_w <= 16384 &&
+        g_settings.window_h <= 16384) {
+        WinSize custom = {g_settings.window_w, g_settings.window_h};
+        bool seen = false;
+        for (int i = 0; i < n; i++)
+            if (same(out[i], custom)) { seen = true; break; }
+        if (!seen && n < WINSIZE_MAX) out[n++] = custom;
+    }
     qsort(out, (size_t)n, sizeof *out, cmp);
     for (int i = 1; i < n; i++)  // (the desktop's own size first)
         if (same(out[i], desk)) {
@@ -335,9 +345,58 @@ void winsize_refresh(void *win) {
     refresh_display(win ? SDL_GetDisplayForWindow((SDL_Window *)win) : target_display());
 }
 
+// Savage Wind Configuration (runtime/ui/launcher.mm) is always a window, never fullscreen: 1280 x 800 points, at most
+// 90 % of the display's usable area, never smaller than 960 x 600 (or the display). The game's own Video settings
+// (fullscreen, size, monitor) apply once Play is pressed (winsize_config_mode(false), then winsize_apply).
+static bool g_config_mode;
+void winsize_config_mode(bool on) { g_config_mode = on; }
+bool winsize_config_active(void) { return g_config_mode; }
+void winsize_config_size(unsigned display, int *w, int *h, int *min_w, int *min_h) {
+    int cw = 1280, ch = 800, mw = 960, mh = 600;
+    SDL_Rect u;
+    if (display && SDL_GetDisplayUsableBounds((SDL_DisplayID)display, &u) && u.w > 0 && u.h > 0) {
+        if (cw > u.w * 9 / 10) cw = u.w * 9 / 10;
+        if (ch > u.h * 9 / 10) ch = u.h * 9 / 10;
+        if (mw > u.w) mw = u.w;
+        if (mh > u.h) mh = u.h;
+    }
+    if (cw < mw) cw = mw;
+    if (ch < mh) ch = mh;
+    *w = cw, *h = ch;
+    if (min_w) *min_w = mw;
+    if (min_h) *min_h = mh;
+}
+
+static void config_window(SDL_Window *w) {
+    SDL_DisplayID d = SDL_GetDisplayForWindow(w);
+    if (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) {
+        SDL_SetWindowFullscreen(w, false);
+        SDL_SyncWindow(w);
+    }
+    if (SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(w);
+    int cw, ch, mw, mh;
+    winsize_config_size(d, &cw, &ch, &mw, &mh);
+    SDL_SetWindowMinimumSize(w, mw, mh);
+    int now_w = 0, now_h = 0;
+    SDL_GetWindowSize(w, &now_w, &now_h);
+    static SDL_Window *sized;  // (sized once per window: the player's own resizing stays)
+    if (sized != w || now_w < mw || now_h < mh) {
+        SDL_SetWindowSize(w, cw, ch);
+        if (d) SDL_SetWindowPosition(w, (int)SDL_WINDOWPOS_CENTERED_DISPLAY(d), (int)SDL_WINDOWPOS_CENTERED_DISPLAY(d));
+        SDL_SyncWindow(w);
+        sized = w;
+        LOG("[window] Configuration: a %dx%d window (at least %dx%d)\n", cw, ch, mw, mh);
+    }
+}
+
 void winsize_apply(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     if (!w) return;
+    if (g_config_mode && !getenv("SAVAGEWIND_WINDOW")) {  // (Configuration: its own window; test windows keep theirs)
+        config_window(w);
+        return;
+    }
+    SDL_SetWindowMinimumSize(w, 0, 0);  // (back from Configuration: the game's sizes)
     static bool first = true;
     // test windows (SAVAGEWIND_WINDOW / SAVAGEWIND_HIDDEN) keep their size and display at start and are never made
     // fullscreen

@@ -7,10 +7,12 @@
 #include "game_sites.h"
 #include "hle.h"
 #include "quick_drop_action.h"
+#include "quick_replace.h"
+#include "settings.h"
 
 extern uint64_t input_buttons_now(void);
 extern void input_consume_buttons(uint64_t);
-enum { QUICK_DROP_BUTTON = 1 << 3, QUICK_BACK_BUTTON = 1 << 1 };
+enum { QUICK_DROP_BUTTON = 1 << 2, QUICK_BACK_BUTTON = 1 << 1 };  // (Switch X drops, Y sorts: as in TotK, #1458)
 static uint64_t menu_screen, menu_buttons;
 static bool guest_range(uint64_t addr, uint64_t size);
 static uint64_t probe_call(Cpu *, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -22,11 +24,12 @@ static uint64_t hint_now_ms(void) {
     return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-// 0 hidden, 1/2 drop unavailable/available, 3 back only.
+// 0 hidden, 1/2 drop unavailable/available, 3 back only,
+// 4/5 replacement unavailable/available, 6/7 replacement with its native card.
 // Expiry also handles reset/load
 // transitions that bypass the normal Menu callback.
 int quick_drop_hint_state(void) {
-    if (!quick_drop_action_enabled()) return 0;
+    if (!quick_drop_action_enabled() && !settings_quick_replace()) return 0;
     uint64_t hint = atomic_load(&drop_hint);
     if (!hint || hint_now_ms() - (hint >> 3) > 150) return 0;
     return hint & 7;
@@ -35,7 +38,7 @@ int quick_drop_hint_state(void) {
 static void update_drop_hint(Cpu *c) {
     uint64_t screen = c->x[0];
     atomic_store(&drop_hint, 0);
-    if (!quick_drop_action_enabled() || !guest_range(screen, 0x38e5) ||
+    if ((!quick_drop_action_enabled() && !quick_replace_active()) || !guest_range(screen, 0x38e5) ||
         LD8(screen + 0x38e4) == 2) return;
     int category = (int32_t)LD32(screen + 0x3738);
     if (category < 0 || category > 4) return;
@@ -49,6 +52,10 @@ static void update_drop_hint(Cpu *c) {
     if (!guest_range(mgr, 0x45000)) return;
     int state = 1;
     probe_call(c, g_site.pouch_lock, mgr + 0x28, 0, 0);
+    if (quick_replace_active()) {
+        extern void quick_replace_durability(uint64_t, int, int, bool);
+        quick_replace_durability(screen, count, selected, quick_replace_bottom_layout());
+    }
     if (count > 0 && count <= 20 && selected >= 0 && selected < count) {
         uint64_t item = LD64(screen + 0x37c8 + (uint64_t)selected * 8);
         if (guest_range(item, 0x38) && LD8(item + 0x25) &&
@@ -60,6 +67,7 @@ static void update_drop_hint(Cpu *c) {
         }
     }
     probe_call(c, g_site.pouch_unlock, mgr + 0x28, 0, 0);
+    if (quick_replace_active()) state += quick_replace_bottom_layout() ? 5 : 3;
     atomic_store(&drop_hint, (hint_now_ms() << 3) | state);
 }
 
@@ -183,6 +191,7 @@ static void quick_drop_menu(Cpu *c) {
 
 
 void rt_quick_drop_menu(Cpu *c) {
+    if (quick_replace_menu(c)) { update_drop_hint(c); return; }
     if (!quick_drop_enabled()) {
         menu_screen = menu_buttons = 0;
         atomic_store(&drop_hint, 0);

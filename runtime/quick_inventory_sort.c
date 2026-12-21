@@ -6,12 +6,13 @@
 #include "hle.h"
 #include "game_sites.h"
 #include "quick_inventory_sort.h"
+#include "quick_replace.h"
 #include "settings.h"
 
 extern uint64_t input_buttons_now(void);
 extern void input_consume_buttons(uint64_t);
 
-enum { SORT_X = 1 << 2, SORT_OTHER_ACTIONS = 1 | 2 | 8 };
+enum { SORT_Y = 1 << 3, SORT_OTHER_ACTIONS = 1 | 2 | 4 };  // (Switch Y sorts, as in the inventory and TotK, #1458)
 static bool sort_ready;
 static uint64_t sort_screen, sort_buttons;
 static _Atomic uint64_t sort_hint_time;
@@ -112,7 +113,7 @@ static void sort_execute(Cpu *original) {
     // Honor the native event, modal and equipment restrictions.
     if (sort_call(&scratch, g_site.quick_sort_event, 0, 0, 0) ||
         sort_call(&scratch, g_site.quick_sort_player_busy, 0, 0, 0) ||
-        sort_call(&scratch, g_site.quick_sort_modal, 0, 0, 0)) return;
+        (sort_call(&scratch, g_site.quick_sort_modal, 0, 0, 0) && !quick_replace_card_sort_allowed(screen))) return;
     uint64_t mgr = LD64(screen + 0x3640), items[20], equipped[4];
     int category = (int32_t)LD32(screen + 0x3738);
     int count = (int32_t)LD32(screen + 0x3880);
@@ -172,11 +173,11 @@ void rt_quick_inventory_sort_menu(Cpu *c) {
     uint64_t buttons = input_buttons_now(), pressed = buttons & ~sort_buttons;
     sort_buttons = buttons;
     if (c->x[0] != sort_screen) { sort_screen = c->x[0]; return; }
-    if (!(pressed & SORT_X) || !sort_ready || !quick_inventory_sort_enabled()) return;
+    if (!(pressed & SORT_Y) || !sort_ready || !quick_inventory_sort_enabled()) return;
     // Cancel and other mutations win even when X has the newest edge.
     if (buttons & SORT_OTHER_ACTIONS) return;
     if (!sort_shape(c->x[0])) return;
-    input_consume_buttons(SORT_X);
+    input_consume_buttons(SORT_Y);
     sort_execute(c);
 }
 

@@ -460,7 +460,7 @@ static uint64_t since(int ev, uint64_t now) {
     return t && now >= t ? now - t : UINT64_MAX;
 }
 
-extern bool input_aiming(void);  // runtime/hle/input.c: the bow's camera runs
+extern bool input_bow_aiming(void);  // runtime/hle/input.c: the bow's camera runs
 
 #define BOW_GIVE 6      // the bowstring's full draw: the zone where R2's resistance gives
 #define SHIELD_CLICK 4  // the zone where L2 clicks
@@ -480,7 +480,7 @@ static void trig_choose(Triggers *t, SDL_Gamepad *pad, bool play, uint64_t now) 
     // Where each goes down and comes back up: the same whatever is felt, so that a pull never surprises
     t->press[0] = PULL(SHIELD_CLICK + .5f), t->hold[0] = PULL(2.5f);
     t->press[1] = PULL(BOW_GIVE + .5f), t->hold[1] = PULL(4);
-    bool zl = tpulled[0], zr = tpulled[1], drawing = zr && input_aiming();
+    bool zl = tpulled[0], zr = tpulled[1], drawing = zr && input_bow_aiming();
     if (!drawing) draw_ns = 0;
     else if (!draw_ns) draw_ns = now;
     // What the whole hand feels, in both alike

@@ -4,6 +4,7 @@
 // and AMD's own build of the FSR 3.1 upscaler (3.1.6; SAVAGEWIND_FSR3_API=1 has Upscaler FSR 3 use it in place of
 // the built-in one, fsr3.cpp). Same inputs as fsr3.h's Fsr3Dispatch. Without the DLLs, or elsewhere, nothing is
 // available and the rest of the game is as before.
+// Linux: fsr4-vk's amd_fidelityfx_upscaler_vk.so stands in (FSR 4 only), from SAVAGEWIND_FSR4_LIB, the executable's folder or the data folder
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,6 +28,9 @@ bool fsr_api_usable(int major);
 // failed (the scene goes on without it, and that version is not tried again this run)
 bool fsr_api_dispatch(const Fsr3Dispatch *d, int major);
 void fsr_api_destroy(void);
+// An image is being destroyed (textures.c, once the GPU is done with it): a context given its handle is made again
+// before that handle, now another image's, is given to it (#1798). Any thread.
+void fsr_api_image_gone(VkImage image);
 
 bool fsr4_available(void);  // fsr_api_has(4)
 bool fsr3_api_wanted(void);  // SAVAGEWIND_FSR3_API=1 and fsr_api_has(3)

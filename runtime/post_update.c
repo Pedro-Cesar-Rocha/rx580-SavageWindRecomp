@@ -22,6 +22,7 @@ void vk_cache_path(char *out, size_t n, const char *name);  // (runtime/nvn/vulk
 #define MAKE_DIR(p) mkdir(p, 0755)
 #endif
 #include "paths.h"
+#include "settings.h"
 #include "update_core.h"
 bool plat_exe_path(char *buf, size_t size);  // (runtime/platform.h: not included, its mkdir would take MAKE_DIR's place)
 
@@ -131,8 +132,8 @@ bool post_update_shipped(void) {
 }
 
 bool post_update_pending(const char *version) {
-    if (!post_update_shipped() || !file_there("extracted/exefs/main")) return false;
     char p[1100], last[80] = "";
+    if (!post_update_shipped() || !rt_game_path("exefs/main", p, sizeof p) || !file_there(p)) return false;
     cache_file(p, sizeof p, "last-version.txt");
     return !read_line(p, last, sizeof last) || strcmp(last, version) != 0;
 }
@@ -216,8 +217,11 @@ void post_update_reset_shaders(const char *version) {
     if (read_line(p, done, sizeof done) && !strcmp(done, version)) return;  // (an update cut off after this: keep what's made)
     // Only what is derived from the shaders. Not vk_shader_keys.list or vk_pipelines.list: those record what this
     // player's game has drawn, are what the precompilation works from, and nothing can make them again but playing.
+    // And precompile.c's count of setups a driver stopped in a row: at three it leaves the pipelines out for good, and
+    // this version may be the one that gets through (#1502).
     static const char *const dirs[] = {"xlate", "spirv"};
-    static const char *const files[] = {"vk_pipelines.bin", "vk_precompiled.bin", "precompiled.txt"};
+    static const char *const files[] = {"vk_pipelines.bin", "vk_precompiled.bin", "precompiled.txt",
+                                        "vk_precompile_crashes.txt"};
     char q[1100];
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
         cache_file(q, sizeof q, dirs[i]);
@@ -421,6 +425,10 @@ static void launcher_find(void) {
     if (cut && cut > up && cut[-1] != ':') *cut = 0;  // (none above a drive's or the disk's top)
     else up[0] = 0;
     g_launcher = uc_launcher_installed(dir, up, launcher_file, getenv("RECOMPLAUNCHER"));
+    if (g_launcher && !uc_launcher_updates(g_launcher, rt_version())) {
+        fprintf(stderr, "[update] installed by %s, which doesn't offer newer nightly builds: checking for them here\n", g_launcher);
+        g_launcher = NULL;
+    }
     if (g_launcher) fprintf(stderr, "[update] installed by %s, which updates it: no update checks of its own\n", g_launcher);
 }
 
@@ -431,8 +439,36 @@ const char *update_launcher(void) {
     return g_launcher;
 }
 
+// The channel chosen (settings update_channel: 0 the build's own, 1 stable, 2 nightly) for SW Update, in the environment
+// its process inherits (Windows: SW Update.exe; Linux: appimage_find_update, here)
+void update_channel_apply(void) {
+    int c = g_settings.update_channel;
+    const char *v = c == 1 ? "stable" : c == 2 ? "nightly" : "";
+#ifdef _WIN32
+    _putenv_s("SAVAGEWIND_UPDATE_CHANNEL", v);  // ("": removed)
+#else
+    if (*v) setenv("SAVAGEWIND_UPDATE_CHANNEL", v, 1);
+    else unsetenv("SAVAGEWIND_UPDATE_CHANNEL");
+#endif
+}
+
+bool update_channel_nightly(void) {
+    int c = g_settings.update_channel;
+    return c == 2 || (c == 0 && uc_version_nightly(rt_version()));
+}
+
+// A new channel: what the last check found was for the other one
+void update_check_again(void) {
+    pthread_mutex_lock(&g_check_lock);
+    bool idle = g_state != UPDATE_CHECKING;
+    if (idle) g_state = UPDATE_IDLE, g_version[0] = g_message[0] = 0;
+    pthread_mutex_unlock(&g_check_lock);
+    if (idle) update_check_start();
+}
+
 void update_check_start(void) {
     if (update_launcher()) return;  // (the launcher that installed it updates it)
+    update_channel_apply();
 #ifdef _WIN32
     char exe[1100];
     if (!post_update_shipped() || !rt_resource("SW Update.exe", NULL, exe, sizeof exe)) return;
@@ -464,12 +500,14 @@ void update_apply_here(char *title, size_t tn, char *what, size_t wn) { (void)ti
 float update_apply_progress(void) { return -1; }
 
 bool update_apply_start(void) {
+    update_channel_apply();
     char a[64];
     snprintf(a, sizeof a, "--apply --wait-pid %lu", GetCurrentProcessId());
     return start_tool(a, NULL, 0);
 }
 
 bool update_rollback_start(void) {
+    update_channel_apply();
     char a[64];
     snprintf(a, sizeof a, "--rollback --wait-pid %lu", GetCurrentProcessId());
     return start_tool(a, NULL, 0);
@@ -516,6 +554,9 @@ void post_update_mark_failed(const char *version) { (void)version; }
 bool post_update_failed_before(const char *version) { (void)version; return false; }
 bool post_update_can_rollback(void) { return false; }
 const char *update_launcher(void) { return NULL; }
+void update_channel_apply(void) {}
+bool update_channel_nightly(void) { return false; }
+void update_check_again(void) {}
 void update_check_start(void) {}
 UpdateState update_check_state(char *version, size_t vn, char *message, size_t mn) {
     if (vn) version[0] = 0;

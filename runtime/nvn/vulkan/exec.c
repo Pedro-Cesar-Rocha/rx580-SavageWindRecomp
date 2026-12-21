@@ -9212,28 +9212,13 @@ static bool cs_reads_driver_row(const ShaderInfo *si, int row) {
     return (si->cbuf_rows_all & 1) || ((si->cbuf_rows[0][row >> 6] >> (row & 63)) & 1);
 }
 
-// What a dispatch of cp can reach (rd: up to 34) and may write (wr: up to 16) with the bindings as they are; false:
-// it can't be told
-static bool dispatch_ranges(const CsProg *cp, DovRange *rd, int *nrd, DovRange *wr, int *nwr) {
-    const ShaderInfo *si = cp->si;
-    *nrd = *nwr = 0;
-    for (int i = 0; i < si->ntex; i++)
-        if (si->tex[i].is_image) return false;
-    for (int i = 0; i < 16; i++) {
-        Range r = st.sbuf[5][i];
-        if (!r.addr || !r.size || !cs_reads_driver_row(si, 49 + i)) continue;
-        rd[(*nrd)++] = (DovRange){r.addr, r.addr + r.size};
-        if (si->writes_gmem) wr[(*nwr)++] = (DovRange){r.addr, r.addr + r.size};
-    }
-    if (si->writes_gmem && !*nwr) return false;
-    for (int i = 0; i < 18; i++) {
-        Range r = st.ubuf[5][i];
-        if (!r.addr || !cs_reads_driver_row(si, 33 + i)) continue;
-        rd[(*nrd)++] = (DovRange){r.addr, r.addr + (r.size ? r.size : 0x10000)};
-    }
-    return true;
-}
-
+// What a dispatch of cp can reach (rd) and may write (wr), up to DF_ONE each, with the bindings as they are; false: it
+// can't be told. (0.7.2 merge) The ranges are opt disp_free's (df_ranges): its constant buffers in hardware slots too,
+// global memory reached past a buffer's size, and a shader reading global memory through none of c0's rows not bounded.
+// The fork's own rows only (storage and constant buffers by c0's rows, at their sizes) let dispatches that read what
+// another wrote go side by side: in the cutscene after loading a save (Demo025_0) they wrote over the game's memory,
+// host stacks included, and every game thread crashed.
+static bool dispatch_ranges(const CsProg *cp, DovRange *rd, int *nrd, DovRange *wr, int *nwr);
 static bool dov_meet(const DovRange *a, int na, const DovRange *b, int nb) {
     for (int i = 0; i < na; i++)
         for (int j = 0; j < nb; j++)
@@ -9311,6 +9296,22 @@ static bool df_apart(const DfRange *o, int n) {  // o reads nothing the set writ
     return true;
 }
 
+static bool dispatch_ranges(const CsProg *cp, DovRange *rd, int *nrd, DovRange *wr, int *nwr) {
+    const ShaderInfo *si = cp->si;
+    *nrd = *nwr = 0;
+    for (int i = 0; i < si->ntex; i++)
+        if (si->tex[i].is_image) return false;
+    int dfv = OPT_VAL(DISP_FREE);
+    DfRange o[DF_ONE];
+    int n = df_ranges(si, (uint64_t)(dfv > 1 ? dfv - 1 : 8) << 10, o);  // (at least 8 KB past: the HUD text's reads)
+    if (n < 0) return false;
+    for (int i = 0; i < n; i++) {
+        rd[(*nrd)++] = (DovRange){o[i].lo, o[i].hi};
+        if (o[i].w) wr[(*nwr)++] = (DovRange){o[i].lo, o[i].hi};
+    }
+    return !(si->writes_gmem && !*nwr);
+}
+
 static void wait_built(_Atomic int *state);
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
@@ -9333,7 +9334,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     static int chain = -1;
     if (chain < 0) chain = !getenv("SAVAGEWIND_VK_DISPATCH_CHAIN") || atoi(getenv("SAVAGEWIND_VK_DISPATCH_CHAIN"));
     // (dispatches side by side, above) a dispatch the ones since the last barrier can't affect, nor it them, goes without one
-    DovRange rd[34], wr[16];
+    DovRange rd[DF_ONE], wr[DF_ONE];
     int nrd = 0, nwr = 0;
     bool known = dispatch_overlap_on() && dispatch_ranges(cp, rd, &nrd, wr, &nwr);
     // (a dispatch after passes, above) passes since the last full barrier: neither a barrier nor a compute-only one
@@ -9368,10 +9369,16 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         df_n = 0;
     }
     barr.other = barr.vtx_hazard = true;  // (the next pass: behind a full barrier)
-    memcpy(dov_w + dov_nw, wr, (size_t)nwr * sizeof *wr);
-    memcpy(dov_r + dov_nr, rd, (size_t)nrd * sizeof *rd);
-    dov_nw += nwr;
-    dov_nr += nrd;
+    // (opt disp_free's way, above, leaves the lists as they were: past their room what follows is not known, a barrier
+    // before the next dispatch, instead of a copy past their end)
+    if (dov_nw + nwr <= DOV_MAX && dov_nr + nrd <= DOV_MAX) {
+        memcpy(dov_w + dov_nw, wr, (size_t)nwr * sizeof *wr);
+        memcpy(dov_r + dov_nr, rd, (size_t)nrd * sizeof *rd);
+        dov_nw += nwr;
+        dov_nr += nrd;
+    } else {
+        dov_unknown = true;
+    }
     dov_unknown |= !known;
     if (dn < 0) df_n = -1;
     else memcpy(df_set + df_n, dr, (size_t)dn * sizeof dr[0]), df_n += dn;

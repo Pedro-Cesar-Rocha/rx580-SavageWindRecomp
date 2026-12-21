@@ -515,7 +515,36 @@ static bool dl_tracked(const TexBackend *b) { return b && b->dl_ok && b->dl_atta
 static VkImageLayout dl_layout(const TexBackend *b) { return dl_tracked(b) ? dl_vkb(b, b->dl) : VK_IMAGE_LAYOUT_GENERAL; }
 static bool dl_any(void) { return vk_depth_layouts() || vk_color_layouts(); }
 
+// The lists' counts in range, and one thread in them at a time. 0.7.2 merge: in a cutscene after an area transition
+// dl_nout was -1 when dl_to added an image, so dl_out[-1] = b wrote the pointer over dl_nout and dl_npend (they sit
+// just before dl_out): dl_flush then queued 114 barriers from its 32 (0x72, the pointer's high half) and the threads
+// went on to run garbage. A count out of range is logged and the list dropped (its images keep the layout they are
+// in: dl_to moves them from there when next asked).
+static _Atomic uintptr_t dl_who;
+static __thread int dl_depth;
+static void dl_enter(void *ra) {
+    if (dl_depth++) return;
+    uintptr_t me = (uintptr_t)&dl_depth, none = 0;
+    if (!atomic_compare_exchange_strong(&dl_who, &none, me)) {
+        static _Atomic int n;
+        if (atomic_fetch_add(&n, 1) < 8) LOG("[vk] layout lists entered by two threads at once (from %p)\n", ra);
+    }
+}
+static void dl_leave(void) {
+    if (--dl_depth) return;
+    uintptr_t me = (uintptr_t)&dl_depth;
+    atomic_compare_exchange_strong(&dl_who, &me, (uintptr_t)0);
+}
+static void dl_counts_check(const char *where) {
+    if (dl_nout >= 0 && dl_nout <= 64 && dl_npend >= 0 && dl_npend <= 32) return;
+    static int n;
+    if (n++ < 8) LOG("[vk] layout lists out of range in %s: %d images out, %d transitions queued; dropped\n", where, dl_nout, dl_npend);
+    if (dl_nout < 0 || dl_nout > 64) dl_nout = 0;
+    if (dl_npend < 0 || dl_npend > 32) dl_npend = 0;
+}
+
 static void dl_flush(VkCommandBuffer cb) {  // (outside a pass) the transitions asked for since the last flush
+    dl_counts_check("dl_flush");
     if (!dl_npend) return;
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = (uint32_t)dl_npend,
                            .pImageMemoryBarriers = dl_pend};
@@ -525,9 +554,17 @@ static void dl_flush(VkCommandBuffer cb) {  // (outside a pass) the transitions 
 
 // Tracked image b into layout l, recorded with the next dl_flush (the caller is outside a pass and flushes before the
 // use). The barrier also orders the image's earlier uses before its next ones.
+static void dl_to_(TexBackend *b, int l);
 static void dl_to(TexBackend *b, int l) {
     if (!dl_tracked(b) || b->dl == l || !b->image) return;  // (no image: nothing to move, never a barrier naming none)
-    if (dl_npend == 32) dl_flush(vk_cmd());
+    dl_enter(__builtin_return_address(0));
+    dl_to_(b, l);
+    dl_leave();
+}
+static void dl_to_(TexBackend *b, int l) {
+    dl_counts_check("dl_to");
+    if (dl_npend >= 32) dl_flush(vk_cmd());
+    if (!dl_tracked(b) || b->dl == l) return;  // (the flush's command buffer may have changed it)
     dl_pend[dl_npend++] = (VkImageMemoryBarrier2){
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -538,21 +575,23 @@ static void dl_to(TexBackend *b, int l) {
     b->dl = (uint8_t)l;
     stat_dl_trans++;
     int k = 0;
+    dl_counts_check("dl_to's list");
     while (k < dl_nout && dl_out[k] != b) k++;
     if (l == DL_RO) {
-        if (k < dl_nout) dl_out[k] = dl_out[--dl_nout];
+        if (k < dl_nout && dl_nout > 0) dl_out[k] = dl_out[--dl_nout];
     } else if (k == dl_nout) {
-        if (dl_nout == 64) {  // (never in practice: the oldest goes back first)
+        if (dl_nout >= 64) {  // (never in practice: the oldest goes back first)
             TexBackend *o = dl_out[0];
             dl_out[0] = dl_out[--dl_nout];
             dl_to(o, DL_RO);
         }
-        dl_out[dl_nout++] = b;
+        if (dl_nout >= 0 && dl_nout < 64) dl_out[dl_nout++] = b;
     }
 }
 
 // Every tracked image out of its resting layout but the nkeep in keep back in it (a pass about to begin: its targets)
 static void dl_release_except(TexBackend *const *keep, int nkeep) {
+    dl_counts_check("dl_release_except");
     for (int i = dl_nout - 1; i >= 0; i--) {
         if (i >= dl_nout) continue;
         bool k = false;
@@ -590,6 +629,8 @@ void vk_dl_upload(VkCommandBuffer cb, TexBackend *b, bool before) {
 
 static TexBackend *bar_be[64];  // (pass_barrier_note) the images of barr.img, for their layouts
 void vk_dl_forget(TexBackend *b) {  // (textures.c destroy_image) its image goes: nothing may name it any more
+    dl_enter(__builtin_return_address(0));
+    dl_counts_check("vk_dl_forget");
     for (int i = 0; i < dl_nout; i++) if (dl_out[i] == b) { dl_out[i] = dl_out[--dl_nout]; break; }
     for (int i = 0; i < dl_npend; i++)  // (a transition not recorded yet: dropped, the image is never used again)
         if (b->image && dl_pend[i].image == b->image) { dl_pend[i--] = dl_pend[--dl_npend]; }
@@ -597,6 +638,7 @@ void vk_dl_forget(TexBackend *b) {  // (textures.c destroy_image) its image goes
     if (pass_dl_be == b) pass_dl_be = NULL;
     b->dl = DL_GENERAL;
     b->dl_attached = false;
+    dl_leave();
 }
 
 // The layout a transfer command names for image b (outside a pass): src, or the destination (dst) of a copy, blit,

@@ -1123,6 +1123,20 @@ void build_items(void) {
                        "Guardian taking aim, his runes, fire, frost and shocks.",
                        [](const Item &) { return (int)g_settings.ds_lightbar; },
                        [](const Item &, int x) { g_settings.ds_lightbar = x; }, 1));
+    v.push_back(toggle(P_CONTROLS, "Touchpad gestures",
+                       "In play: swipe down to whistle. Swipe sideways on the upper half for the next or "
+                       "previous weapon, on the lower half for the shield (with R2 held: bow and arrows); "
+                       "swipe up on the right or left half for the next or previous rune. In menus, swipe left "
+                       "or right to change tab; on the map, drag a finger to move the cursor, pinch to zoom "
+                       "and flick sideways to change tab. The touchpad's click opens the map.",
+                       [](const Item &) { return (int)g_settings.touch_gestures; },
+                       [](const Item &, int x) { g_settings.touch_gestures = x; }, 0));
+    v.push_back(toggle(P_CONTROLS, "Share: pictures and clips",
+                       "On a PlayStation controller, tap Share for a picture (the screenshots folder); tap it "
+                       "twice to save the last 30 seconds as a video with the Windows Game Bar (its background "
+                       "recording must be on). The touchpad's click opens the map instead.",
+                       [](const Item &) { return (int)g_settings.ps_share; },
+                       [](const Item &, int x) { g_settings.ps_share = x; }, 0));
     v.push_back(toggle(P_CONTROLS, "Free camera with both sticks",
                        "Clicking both sticks together turns the free camera on and off. Home on the keyboard always does. "
                        "While it's on: F8 or d-pad up changes the filter, [ and ] or d-pad left and right the hour, F7 or "

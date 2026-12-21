@@ -439,6 +439,8 @@ void settings_load(void) {
         else if (!strcmp(key, "ds_effects")) g_settings.ds_effects = atoi(val) != 0;
         else if (!strcmp(key, "ds_triggers")) g_settings.ds_triggers = atoi(val) != 0;
         else if (!strcmp(key, "ds_lightbar")) g_settings.ds_lightbar = atoi(val) != 0;
+        else if (!strcmp(key, "touch_gestures")) g_settings.touch_gestures = atoi(val) != 0;
+        else if (!strcmp(key, "ps_share")) g_settings.ps_share = atoi(val) != 0;
         else if (!strcmp(key, "freecam_sticks")) g_settings.freecam_sticks = atoi(val) != 0;
         else if (!strcmp(key, "quick_drop")) g_settings.quick_drop = atoi(val) != 0;
         else if (!strcmp(key, "quick_sort")) g_settings.quick_sort = atoi(val) != 0;
@@ -801,6 +803,8 @@ void settings_save(void) {
     fprintf(f, "ds_effects = %d\n", g_settings.ds_effects);
     fprintf(f, "ds_triggers = %d\n", g_settings.ds_triggers);
     fprintf(f, "ds_lightbar = %d\n", g_settings.ds_lightbar);
+    fprintf(f, "touch_gestures = %d\n", g_settings.touch_gestures);
+    fprintf(f, "ps_share = %d\n", g_settings.ps_share);
     fprintf(f, "freecam_sticks = %d\n", g_settings.freecam_sticks);
     fprintf(f, "quick_drop = %d\n", g_settings.quick_drop);
     fprintf(f, "quick_sort = %d\n", g_settings.quick_sort);

@@ -29,6 +29,7 @@
 #include "../pc_cursor.h"
 #include "../pc_bow.h"
 #include "../quick_drop_action.h"
+#include "../touchpad.h"
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -38,6 +39,36 @@ enum {
 _Static_assert(BTN_DOWN == BIND_DOWN && BTN_ZL == BIND_ZL, "bindings follow the button bits");
 
 static _Atomic uint64_t key_buttons, pad_buttons;
+// Presses for a while (input_pulse): until when each Switch button is held
+static _Atomic uint64_t pulse_end[BIND_PAD_COUNT];
+void input_pulse(int input, uint64_t ns) {
+    if (input >= 0 && input < BIND_PAD_COUNT) atomic_store(&pulse_end[input], plat_now_ns() + ns);
+}
+static _Atomic uint64_t held_buttons;  // (input_hold)
+void input_hold(int input, bool down) {
+    if (input < 0 || input >= BIND_PAD_COUNT) return;
+    if (down) atomic_fetch_or(&held_buttons, 1ull << input);
+    else atomic_fetch_and(&held_buttons, ~(1ull << input));
+}
+static uint64_t pulse_buttons(void) {
+    uint64_t now = plat_now_ns(), b = atomic_load(&held_buttons);
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if (now < atomic_load_explicit(&pulse_end[i], memory_order_relaxed)) b |= 1ull << i;
+    return b;
+}
+// The right stick tilted for a while (input_stick_pulse)
+static _Atomic uint64_t stick_pulse_end;
+static _Atomic int32_t stick_pulse_x, stick_pulse_y;
+void input_stick_pulse(int32_t x, int32_t y, uint64_t ns) {
+    stick_pulse_x = x, stick_pulse_y = y;
+    atomic_store(&stick_pulse_end, plat_now_ns() + ns);
+}
+static _Atomic uint64_t lstick_pulse_end;  // (and the left: input_lstick_pulse)
+static _Atomic int32_t lstick_pulse_x, lstick_pulse_y;
+void input_lstick_pulse(int32_t x, int32_t y, uint64_t ns) {
+    lstick_pulse_x = x, lstick_pulse_y = y;
+    atomic_store(&lstick_pulse_end, plat_now_ns() + ns);
+}
 // A contextual action consumes a held button until release, while observers
 // still read the raw snapshot to detect the next physical press.
 static _Atomic uint64_t consumed_buttons;
@@ -205,6 +236,7 @@ static void recompute_pad(void) {
             if (!dualsense_trigger_pulled(pad, side, axis, &pulled)) pulled = axis > 16000;
             if (pulled) host |= 1u << (side ? PADB_RTRIGGER : PADB_LTRIGGER);
         }
+        host = touchpad_buttons(pad, host);  // (a PlayStation controller's Share and touchpad click: hle/touchpad.c)
     }
     {   // The free camera (hle/freecam.c): both stick clicks together turn it on and off (with the Controls option off they
         // only turn it off); while it is on the controller moves it and the game sees the controller at rest
@@ -535,6 +567,7 @@ void input_mouse_update(SDL_Window *w) {
     }
     vibration_update(pad, win_focused && !host_test);
     static bool cur;
+    touchpad_window(w);
     pc_cursor_window(w);
     bool want = w && win_focused && g_settings.mouse_camera && !pc_cursor_active() && !menu_input_captured() && !menu_cursor_free() &&
                 !getenv("SAVAGEWIND_INPUT") && !getenv("SAVAGEWIND_HOST_INPUT");
@@ -667,6 +700,7 @@ static void pad_open(SDL_JoystickID id) {
 }
 
 void input_handle_event(const SDL_Event *e) {
+    if (touchpad_event(e)) return;  // (the touchpad's gestures, hle/touchpad.c)
     if (pc_cursor_event(e)) return;
     // Mouse bow aiming, in play only: the right button aims (instead of its binding, the shield by default) and the
     // left one fires while it is held (otherwise the left button keeps its binding)
@@ -1074,7 +1108,7 @@ uint64_t input_buttons_now(void) {
     uint64_t raw = muted ? 0 : key_buttons | pad_buttons;
     if (!muted && !framepace_title_ui() && !framepace_menu_ui() && !pc_cursor_active())
         raw = act_gameplay_buttons(raw, game_key, host_buttons);
-    uint64_t b = raw | (muted ? 0 : escape_buttons) | script_buttons;
+    uint64_t b = raw | (muted ? 0 : escape_buttons | pulse_buttons()) | script_buttons;
     control_input_apply(&b, NULL, NULL, NULL, NULL);
     return b;
 }
@@ -1108,7 +1142,7 @@ static void fill_state(Cpu *c) {
     uint64_t bow = pc_bow_sample();
     bool in_menu = menu || framepace_title_ui() || framepace_menu_ui();
     uint64_t raw = menu ? 0 : (in_menu ? (key_buttons | pad_buttons) : act_gameplay_buttons(key_buttons | pad_buttons, game_key, host_buttons));
-    uint64_t b = raw | (menu ? 0 : escape_buttons | bow) | script_buttons;
+    uint64_t b = raw | (menu ? 0 : escape_buttons | bow | pulse_buttons()) | script_buttons;
     if (!menu) b |= auto_continue_buttons(b);  // (not while the overlay has the controls)
     b=pc_cursor_buttons(b);
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
@@ -1124,8 +1158,9 @@ static void fill_state(Cpu *c) {
     bool map_keys=pc_cursor_map_navigation();
     int32_t klx = menu || map_keys ? 0 : key_lx, kly = menu || map_keys ? 0 : key_ly;
     if (horse_riding() && klx && kly > 0) kly = 0;
-    int32_t lx = clamp_axis(klx + plx + script_lx);
-    int32_t ly = clamp_axis(kly + ply + script_ly);
+    bool lflick = !menu && plat_now_ns() < atomic_load(&lstick_pulse_end);  // (the touchpad on the map)
+    int32_t lx = clamp_axis(klx + plx + script_lx + (lflick ? lstick_pulse_x : 0));
+    int32_t ly = clamp_axis(kly + ply + script_ly + (lflick ? lstick_pulse_y : 0));
     // Gate at each poll: an arrow or Enter held when a menu closes must never move the player or press A.
     // Event activity also includes cutscenes and fanfares, so it cannot identify dialogue choices safely.
     if (!menu && (framepace_title_ui() || framepace_menu_ui())) {
@@ -1135,7 +1170,9 @@ static void fill_state(Cpu *c) {
     }
     int32_t mx = 0, my = 0;
     if (!menu) mouse_stick(&mx, &my);
-    int32_t rx = clamp_axis((menu ? 0 : key_rx + prx + mx) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pry + my) + script_ry);
+    bool flick = !menu && plat_now_ns() < atomic_load(&stick_pulse_end);  // (the touchpad going through a quick menu)
+    int32_t fx = flick ? stick_pulse_x : 0, fy = flick ? stick_pulse_y : 0;
+    int32_t rx = clamp_axis((menu ? 0 : key_rx + prx + mx + fx) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pry + my + fy) + script_ry);
     // d-pad / arrow keys walk (setting) while the stick is at rest. "At rest" has a dead zone: a controller's stick
     // never reads exactly 0 (a DualSense rests at a few hundred), which used to turn the d-pad off altogether.
     if (!menu && g_settings.dpad_move && (int64_t)lx * lx + (int64_t)ly * ly < 8000ll * 8000) {

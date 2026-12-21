@@ -26,6 +26,17 @@ enum {
     BIND_FLY,                                            // toggles fly mode (control endpoint builds, runtime/control_fly.c)
     BIND_KEY_COUNT                                       // keyboard: buttons + both sticks + walk + tilt + gyro + fly
 };
+// Presses a Switch input (BIND_A..BIND_DOWN) for ns from now, beside the player's own: a gesture on the touchpad
+// (runtime/hle/touchpad.c). Any thread.
+void input_pulse(int input, uint64_t ns);
+// Holds a Switch input down until let go (the touchpad's finger holding a quick menu open). Any thread.
+void input_hold(int input, bool down);
+// Tilts the right stick to (x, y) (-32767..32767, y up) for ns from now, beside the player's own: the touchpad going
+// through a quick menu, zooming the map. Any thread.
+void input_stick_pulse(int32_t x, int32_t y, uint64_t ns);
+// The same for the left stick: the touchpad moving the map's cursor. Any thread.
+void input_lstick_pulse(int32_t x, int32_t y, uint64_t ns);
+
 // BIND_DEV_ANY (a capture only): the next press of either device is taken, a controller button for the controller side,
 // a key or mouse button for the keyboard side (only the stick-direction slots ignore the controller)
 enum { BIND_DEV_PAD, BIND_DEV_KEY, BIND_DEV_ANY };

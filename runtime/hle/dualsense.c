@@ -760,8 +760,10 @@ void dualsense_hit(uint32_t cost) {
     uint64_t now = plat_now_ns();
     if (now - last < MS(45)) return;  // (one per blow: a swing can strike several things at once)
     last = now;
-    float a = cost >= 40 ? .85f : .35f + .0125f * (float)cost;  // (a stick's tap .. a claymore's blow)
-    dualsense_fx_impact(a, 2, 95, 28);                           // (the weapon's hand)
+    // Both hands, in the band the actuators give most (a thump near 120 Hz, its knock near 190), long enough to be
+    // felt through the swing's own effect: a stick's tap .. a claymore's blow, each one plain
+    float a = cost >= 20 ? 1.0f : .85f + .0075f * (float)cost;
+    dualsense_fx_impact(a, 0, 120, 75);
 }
 
 void dualsense_exhausted(void) { dualsense_fx_exhausted(); }

@@ -117,6 +117,8 @@ typedef struct {
     bool ds_effects;     // ... and haptic effects made from the game's sounds (runtime/hle/dualsense_fx.c)
     bool ds_triggers;    // DualSense adaptive triggers in play: R2 a bowstring that draws past its give, L2 the shield's click
     bool ds_lightbar;    // DualSense light bar: what Link goes through (hurt, low hearts, a Guardian's aim, the runes)
+    bool touch_gestures; // a DualSense's / DualShock 4's touchpad: whistle, the quick menus, tabs; its click the map
+    bool ps_share;       // a PlayStation controller's Share: a picture, tapped twice a clip (the touchpad's click the map)
     bool freecam_sticks; // both stick clicks together turn the free camera on and off (hle/input.c)
     int gpu;             // Vulkan adapter index from the startup log; -1: automatic (restart required)
     bool quick_drop;      // native dropping from the quick equipment selector

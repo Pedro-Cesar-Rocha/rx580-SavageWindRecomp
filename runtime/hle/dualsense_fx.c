@@ -225,23 +225,23 @@ typedef struct {
 #define L(n, g, sus, trig) {n, g, K_SUSTAIN, 0, 0, 0, 0, SIDE_BOTH, sus, trig, 0}
 static const Recipe recipes[FX_COUNT] = {
     //                                            gain  timbre      tone   body max   side       trigger
-    [FX_STEP_WALK]      = I("step, walking",       .55f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
-    [FX_STEP_RUN]       = I("step, running",       .72f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
-    [FX_STEP_DASH]      = I("step, sprinting",     .90f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
-    [FX_STEP_BARE]      = I("step, barefoot",      .62f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
-    [FX_LAND_WEAK]      = I("landing",             .75f, T_GROUND,     58,   45, 600, SIDE_BOTH, DS_TE_GROUND),
-    [FX_LAND]           = I("landing, hard",       .90f, T_GROUND,     50,   70, 800, SIDE_BOTH, DS_TE_GROUND),
-    [FX_LAND_STRONG]    = I("landing, heavy",      1.0f, T_GROUND,     42,  110, 1000, SIDE_BOTH, DS_TE_GROUND),
-    [FX_JUMP]           = I("jump",                .42f, T_GROUND,  -1.2f,    0, 350, SIDE_BOTH, 0),
-    [FX_CLIMB]          = I("climbing grip",       .55f, T_GROUND,  -1.3f,    0, 350, SIDE_BOTH, DS_TE_CLIMB),
+    [FX_STEP_WALK]      = I("step, walking",       .20f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
+    [FX_STEP_RUN]       = I("step, running",       .25f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
+    [FX_STEP_DASH]      = I("step, sprinting",     .32f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
+    [FX_STEP_BARE]      = I("step, barefoot",      .22f, T_GROUND,      0,    0, 400, SIDE_BOTH, DS_TE_GROUND),
+    [FX_LAND_WEAK]      = I("landing",             .45f, T_GROUND,     58,   45, 600, SIDE_BOTH, DS_TE_GROUND),
+    [FX_LAND]           = I("landing, hard",       1.0f, T_GROUND,     46,  120, 1000, SIDE_BOTH, DS_TE_GROUND),
+    [FX_LAND_STRONG]    = I("landing, heavy",      1.0f, T_GROUND,     38,  180, 1300, SIDE_BOTH, DS_TE_GROUND),
+    [FX_JUMP]           = I("jump",                .28f, T_GROUND,  -1.2f,    0, 350, SIDE_BOTH, 0),
+    [FX_CLIMB]          = I("climbing grip",       .32f, T_GROUND,  -1.3f,    0, 350, SIDE_BOTH, DS_TE_CLIMB),
     [FX_SLIDE]          = F("slide",               .45f, T_GROUND,      0, 1500, SIDE_BOTH, 0),
     [FX_SURF]           = F("shield surf",         .50f, T_GROUND,      0, 1500, SIDE_BOTH, DS_TE_SURF),
-    [FX_HOOF_WALK]      = I("hoof, walking",       .48f, T_GROUND,   -.8f,   30, 400, SIDE_BOTH, 0),
-    [FX_HOOF_TROT]      = I("hoof, trotting",      .62f, T_GROUND,   -.8f,   30, 400, SIDE_BOTH, 0),
-    [FX_HOOF_GALLOP]    = I("hoof, galloping",     .78f, T_GROUND,  -.75f,   35, 400, SIDE_BOTH, 0),
+    [FX_HOOF_WALK]      = I("hoof, walking",       .26f, T_GROUND,   -.8f,   30, 400, SIDE_BOTH, 0),
+    [FX_HOOF_TROT]      = I("hoof, trotting",      .34f, T_GROUND,   -.8f,   30, 400, SIDE_BOTH, 0),
+    [FX_HOOF_GALLOP]    = I("hoof, galloping",     .44f, T_GROUND,  -.75f,   35, 400, SIDE_BOTH, 0),
     [FX_HORSE_LAND]     = I("horse landing",       .90f, T_GROUND,     45,   80, 800, SIDE_BOTH, 0),
     [FX_ROLL]           = F("roll",                .45f, T_SOFT,        0,  700, SIDE_BOTH, 0),
-    [FX_WADE]           = I("wading",              .42f, T_GROUND,      0,    0, 600, SIDE_ALT,  0),
+    [FX_WADE]           = I("wading",              .25f, T_GROUND,      0,    0, 600, SIDE_ALT,  0),
     [FX_SWIM]           = F("swimming stroke",     .45f, T_SPLASH,      0,  800, SIDE_BOTH, DS_TE_SWIM),
     [FX_SPLASH_IN]      = F("into the water",      .70f, T_SPLASH,      0,  900, SIDE_BOTH, 0),
     [FX_SPLASH_OUT]     = F("out of the water",    .40f, T_SPLASH,      0,  600, SIDE_BOTH, 0),
@@ -316,15 +316,15 @@ static const Recipe recipes[FX_COUNT] = {
     [FX_COOK_START]     = TK("cooking",            .35f, T_TICK,      140,   12, SIDE_BOTH, 0),
     [FX_COOK_HOP]       = I("ingredients hop",     .35f, T_KNOCK,     110,   15, 450, SIDE_ALT,  0),
     [FX_KOROK]          = F("Korok",               .50f, T_SPARKLE,     0,  900, SIDE_BOTH, 0),
-    [FX_KOROK_SEED]     = TK("Korok seed",         .40f, T_SPARKLE,     0,    0, SIDE_BOTH, 0),
-    [FX_ITEM_GET]       = I("item get",            .45f, T_SPARKLE,     0,    0, 700, SIDE_BOTH, 0),
+    [FX_KOROK_SEED]     = TK("Korok seed",         .75f, T_SPARKLE,     0,    0, SIDE_BOTH, 0),
+    [FX_ITEM_GET]       = I("item get",            .90f, T_KNOCK,     150,   30, 500, SIDE_BOTH, 0),
     [FX_EAT]            = I("eating",              .40f, T_PULSE,      80,   15, 2000, SIDE_ALT, 0),
     [FX_DRINK]          = I("drinking",            .35f, T_PULSE,      70,   20, 1500, SIDE_BOTH, 0),
     [FX_FAIRY]          = F("fairy",               .55f, T_SPARKLE,     0, 2500, SIDE_BOTH, 0),
     [FX_HEART_UP]       = I("hearts filled",       .35f, T_PULSE,      90,   20, 1500, SIDE_ALT,  0),
     [FX_HEART]          = {"low hearts", .50f, K_HEART, T_PULSE, 55, 45, 420, SIDE_BOTH, 0, 0, 0},
     [FX_CHALLENGE]      = F("quest done",          .50f, T_SPARKLE,   180, 1500, SIDE_BOTH, 0),
-    [FX_RUPEES]         = IL("rupees",             .22f, T_TICK,      240,    5, 3000, SIDE_ALT),
+    [FX_RUPEES]         = IL("rupees",             .40f, T_TICK,      240,    5, 3000, SIDE_ALT),
     [FX_HORSE_SOOTHE]   = I("horse patted",        .40f, T_SOFT,       80,   20, 900, SIDE_ALT,  0),
     [FX_SPUR]           = I("spurs",               .50f, T_THUMP,      85,   30, 450, SIDE_BOTH, 0),
     [FX_NEIGH]          = F("horse neighs",        .30f, T_HUM,        60, 1200, SIDE_BOTH, 0),
@@ -347,7 +347,7 @@ static const Recipe recipes[FX_COUNT] = {
     [FX_GLIDE]          = L("gliding",             .16f, SUS_GLIDE, DS_TE_GLIDE_ON),
     [FX_FALL]           = L("falling wind",        .22f, SUS_FALL, 0),
     [FX_WATERFALL]      = L("waterfall",           .22f, SUS_WATERFALL, 0),
-    [FX_GRASS]          = L("tall grass",          .07f, SUS_GRASS, 0),
+    [FX_GRASS]          = L("tall grass",          .025f, SUS_GRASS, 0),
     [FX_UPDRAFT]        = L("updraft",             .20f, SUS_UPDRAFT, 0),
     [FX_DESERT_WIND]    = L("sandstorm",           .08f, SUS_SAND, 0),
     [FX_MAGNE_HOLD]     = L("Magnesis' pull",      .18f, SUS_MAGNE, DS_TE_MAGNE),
@@ -507,7 +507,8 @@ static bool classify(const char *name, Snd *s) {
         {"WoodBoxSmall_Break", FX_SMASH, 1}, {"Obj_BreakBoxIron_Break", FX_SMASH, 1},
         {"BreakableRock_Break", FX_SMASH, 1}, {"SE_Cookset_Start", FX_COOK_START, 1}, {"SE_Pot_Jump", FX_COOK_HOP, 1},
         {"SE_Cooking", FX_COOKING, 0}, {"FindKorog_Solve", FX_KOROK, 1}, {"Obj_Plant_Korok_Appear", FX_KOROK, 1},
-        {"Sys_KorogNut_Up", FX_KOROK_SEED, 1}, {"Pl_Get", FX_ITEM_GET, 1}, {"Pl_Eating_", FX_EAT, 0},
+        {"Sys_KorogNut_Up", FX_KOROK_SEED, 1}, {"Pl_Get", FX_ITEM_GET, 1}, {"SYS_ItemGet_Common", FX_ITEM_GET, 1},
+        {"SE_S_GET_RUPEE_GREEN", FX_ITEM_GET, 1}, {"Pl_Eating_", FX_EAT, 0},
         {"Pl_EatEffect_", FX_EAT, 1}, {"Pl_Drink", FX_DRINK, 0}, {"Pl_Swallow", FX_DRINK, 1},
         {"Fairy_Resurrection", FX_FAIRY, 0}, {"Fairy_Flying01_Resurrection", FX_FAIRY, 1},
         {"SE_S_HP_GAUGE_UP", FX_HEART_UP, 1}, {"Sys_HeartAlert_", FX_HEART, 0},
@@ -628,7 +629,7 @@ static bool wanted_file(const char *f) {
     static const char *const files[] = {
         "M_SceneStatic.bars", "M_UI.bars", "MainFieldEnv.bars", "ReactionHit.bars", "Item_CookSet.bars", "Pot.bars",
         "KorokPot.bars", "Barrel.bars", "Obj_BreakBoxIron.bars", "Obj_ThunderRock.bars", "PlayerBeam.bars",
-        "Horse.bars", "Obj_Plant_Korok_A_01.bars",
+        "Horse.bars", "Obj_Plant_Korok_A_01.bars", "GetItemSound.bars",
     };
     size_t n = strlen(f);
     if (n < 6 || strcmp(f + n - 5, ".bars")) return false;
@@ -1011,10 +1012,24 @@ static const Timbre *timbre_of(const Recipe *rc, const Snd *snd, float *body_hz,
     return t;
 }
 
+// Link's and his horse's footfalls, which come several a second: the ground's texture only a touch of each (its full
+// rustle - grass, sand, snow: up to 220 ms a step - ran together into a constant buzz under walking)
+static bool footfall(int fx) {
+    return (fx >= FX_STEP_WALK && fx <= FX_STEP_BARE) || (fx >= FX_HOOF_WALK && fx <= FX_HOOF_GALLOP) || fx == FX_WADE ||
+           fx == FX_JUMP || fx == FX_CLIMB;
+}
+
 // Impacts: each blow in the sound one of the timbre's, as strong as it, its grains as long as the sound's texture
 static int make_impacts(const Recipe *rc, const Snd *snd, int o, Slot *s) {
     float body_hz, body_ms;
     const Timbre *t = timbre_of(rc, snd, &body_hz, &body_ms);
+    Timbre soft;
+    if (footfall((int)(rc - recipes))) {
+        soft = *t;
+        soft.grain_amp *= .3f;
+        soft.grain_len = soft.grain_len > 0 ? soft.grain_len * .3f : 40;
+        t = &soft;
+    }
     int max = FX_RATE * (int)rc->max_ms / 1000, at[16];
     float pk[16];
     if (o > max) o = max;

@@ -345,6 +345,83 @@ static void body_core(Paint *p, const Shape *parts, int n, float k, const Shape 
         }
 }
 
+// ---- outlines: closed smooth curves (Catmull-Rom through points, mirrored about a centre line), as signed distances
+// over the whole drawing: exact near the edge (where the outline and the soft edge are), only the side further off
+#define CURVE_SPANS 8                   // samples a span between two points
+#define CURVE_MAX (2 * 40 * CURVE_SPANS)
+#define FIELD_BAND 6.0f                 // texels: the distance is exact this near the curve
+typedef struct { int n; float v[CURVE_MAX][2]; } Curve;
+// The closed curve through half[0..n-1] (x as offsets right of cx, from the top of the centre line round to its
+// bottom) and their mirror images back up the left
+static void curve_mirrored(Curve *c, const float (*half)[2], int n, float cx) {
+    float pt[80][2];
+    int m = 0;
+    for (int i = 0; i < n; i++) pt[m][0] = cx + half[i][0], pt[m][1] = half[i][1], m++;
+    for (int i = n - 2; i > 0; i--) pt[m][0] = cx - half[i][0], pt[m][1] = half[i][1], m++;
+    c->n = 0;
+    for (int i = 0; i < m; i++) {
+        const float *p0 = pt[(i + m - 1) % m], *p1 = pt[i], *p2 = pt[(i + 1) % m], *p3 = pt[(i + 2) % m];
+        for (int k = 0; k < CURVE_SPANS && c->n < CURVE_MAX; k++, c->n++) {
+            float t = k / (float)CURVE_SPANS, t2 = t * t, t3 = t2 * t;
+            for (int a = 0; a < 2; a++)
+                c->v[c->n][a] = 0.5f * (2 * p1[a] + (p2[a] - p0[a]) * t + (2 * p0[a] - 5 * p1[a] + 4 * p2[a] - p3[a]) * t2 +
+                                        (3 * p1[a] - p0[a] - 3 * p2[a] + p3[a]) * t3);
+        }
+    }
+}
+// The curve's signed distance at each texel's middle (w x h, negative inside): the segments' distances near them,
+// inside or out by the crossings along the row
+static void curve_field(const Curve *c, float *f, uint32_t w, uint32_t h) {
+    for (uint32_t i = 0; i < w * h; i++) f[i] = 1e9f;
+    for (int i = 0; i < c->n; i++) {
+        const float *a = c->v[i], *b = c->v[(i + 1) % c->n];
+        float ex = b[0] - a[0], ey = b[1] - a[1], len2 = maxf(ex * ex + ey * ey, 1e-6f);
+        int X0 = (int)maxf(floorf(minf(a[0], b[0]) - FIELD_BAND), 0), X1 = (int)minf(ceilf(maxf(a[0], b[0]) + FIELD_BAND), (float)w);
+        int Y0 = (int)maxf(floorf(minf(a[1], b[1]) - FIELD_BAND), 0), Y1 = (int)minf(ceilf(maxf(a[1], b[1]) + FIELD_BAND), (float)h);
+        for (int y = Y0; y < Y1; y++)
+            for (int x = X0; x < X1; x++) {
+                float px = x + 0.5f, py = y + 0.5f;
+                float t = clampf(((px - a[0]) * ex + (py - a[1]) * ey) / len2, 0, 1);
+                float d = hypotf(px - a[0] - ex * t, py - a[1] - ey * t);
+                if (d < f[y * w + x]) f[y * w + x] = d;
+            }
+    }
+    float xs[CURVE_MAX];
+    for (uint32_t y = 0; y < h; y++) {
+        float py = y + 0.5f;
+        int n = 0;
+        for (int i = 0; i < c->n; i++) {
+            const float *a = c->v[i], *b = c->v[(i + 1) % c->n];
+            if ((a[1] <= py) != (b[1] <= py)) xs[n++] = a[0] + (py - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+        }
+        for (int i = 1; i < n; i++)  // (a few crossings: insertion sort)
+            for (int j = i; j > 0 && xs[j - 1] > xs[j]; j--) { float t = xs[j]; xs[j] = xs[j - 1], xs[j - 1] = t; }
+        for (int i = 0; i + 1 < n; i += 2) {
+            int X0 = (int)maxf(ceilf(xs[i] - 0.5f), 0), X1 = (int)minf(ceilf(xs[i + 1] - 0.5f), (float)w);
+            for (int x = X0; x < X1; x++) f[y * w + x] = -f[y * w + x];
+        }
+    }
+}
+// A two-tone body from outlines: `shell` the controller (its outline 3 texels wide, then the white shell), the dark
+// middle where it is inside `core`
+static void body_curves(Paint *p, const Curve *shell, const Curve *core) {
+    static float fs[576 * 288], fc[576 * 288];  // (the texture upload's thread only)
+    if (p->w * p->h > 576 * 288) return;
+    curve_field(shell, fs, p->w, p->h);
+    curve_field(core, fc, p->w, p->h);
+    for (uint32_t y = 0; y < p->h; y++)
+        for (uint32_t x = 0; x < p->w; x++) {
+            float d = fs[y * p->w + x], c = clampf(0.5f - d, 0, 1);
+            if (c <= 0) continue;
+            float g = clampf(0.5f - fc[y * p->w + x], 0, 1), in = clampf(0.5f - (d + 3), 0, 1);
+            float l = OUTLINE * (1 - in) + (BODY * (1 - g) + CORE * g) * in;
+            uint8_t *t = p->lin + (uint64_t)y * p->row + x * 2;
+            float a0 = t[1] / 255.0f, a = c + a0 * (1 - c);
+            t[0] = (uint8_t)lroundf((l * c + t[0] * a0 * (1 - c)) / maxf(a, 1e-6f));
+            t[1] = (uint8_t)lroundf(a * 255);
+        }
+}
+
 // Xbox Series: the left stick above the d-pad on the left, the face buttons above the right stick; the Xbox button
 // at the top centre, View and Menu below it, Share under them; the bumpers over the top edge
 static void xbox_drawn(Paint *p) {
@@ -411,20 +488,26 @@ static void ps5_stick(Paint *p, float x, float y) {
     paint(p, circle(x, y, 15.5f), 30);                 // its hollow
     paint_ring(p, circle(x, y, 20.5f), 1.2f, 76);      // its rim, catching the light
 }
+// The outline, traced off the controller from the front (offsets right of the middle, texels): the back edge nearly
+// straight behind the touchpad, the shoulders' rounded corners, widest beside the face buttons, the grips tapering
+// down and out to round ends, their inner edges up into the arch under the PS button
+static const float k_ps5_shell[][2] = {
+    {0, 1.5f}, {90, 1.5f}, {150, 4}, {188, 13}, {210, 31}, {221, 58}, {225, 92}, {222, 128}, {214, 165}, {203, 205},
+    {191, 243}, {178, 271}, {157, 285}, {133, 283}, {115, 268}, {104, 244}, {92, 221}, {70, 206}, {36, 199}, {0, 197},
+};
+// The dark middle: up beside the touchpad (Create and Options on it), out round the d-pad and the face buttons, in
+// under them and down the grips' inner edges (past the bottom: the outline ends it)
+static const float k_ps5_core[][2] = {
+    {0, -20}, {104, -20}, {107, 10}, {126, 26}, {162, 34}, {186, 54}, {192, 86}, {183, 117}, {158, 136}, {131, 150},
+    {116, 176}, {106, 214}, {98, 260}, {90, 320}, {0, 320},
+};
 static void ps5_drawn(Paint *p) {
     const float cx = PS5_CX;
-    const Shape parts[] = {
-        box(cx, 122, 200, 118, 62),
-        seg(118, 118, 140, 234, 45), seg(2 * cx - 118, 118, 2 * cx - 140, 234, 45),  // the grips
-    };
-    const Shape arch = ellipse(cx, 279, 112, 80);  // the bottom edge between the grips, an arch
-    const Shape core[] = {
-        box(cx, 130, 120, 100, 40),                // between the sticks, down to the bottom edge
-        box(cx, 36, 108, 34, 8),                   // behind the touchpad (Create and Options beside it)
-        circle(158.5f, 84, 49), circle(418.5f, 84, 53),  // round the d-pad and the face buttons
-    };
-    body_core(p, parts, 3, 30, &arch, core, 4, 24);
-    paint(p, box(cx, 38, 84, 35, 11), OUTLINE), paint(p, box(cx, 38, 82.5f, 33.5f, 10), PAD);  // the touchpad
+    static Curve shell, core;  // (the texture upload's thread only)
+    curve_mirrored(&shell, k_ps5_shell, sizeof k_ps5_shell / sizeof *k_ps5_shell, cx);
+    curve_mirrored(&core, k_ps5_core, sizeof k_ps5_core / sizeof *k_ps5_core, cx);
+    body_curves(p, &shell, &core);
+    paint(p, box(cx, 37.5f, 84, 34, 11), OUTLINE), paint(p, box(cx, 37.5f, 82, 32, 9.5f), PAD);  // the touchpad
     paint(p, seg(cx - 87, 10, cx - 88.5f, 62, 1.5f), LIGHT), paint(p, seg(cx + 87, 10, cx + 88.5f, 62, 1.5f), LIGHT);
     paint(p, seg(189.5f, 18.5f, 192, 31.5f, 3.1f), DARK), paint(p, seg(387, 18.5f, 384.5f, 31.5f, 3.1f), DARK);
     for (int r = 0; r < 3; r++)  // the speaker

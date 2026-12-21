@@ -574,6 +574,16 @@ test-dualsense-fx: $(B)/test_dualsense_fx
 
 .PHONY: test-dualsense-fx
 
+$(B)/test_touchpad: tools/test_touchpad.c runtime/hle/touchpad.c runtime/touchpad.h runtime/settings.h runtime/input_bind.h
+	@mkdir -p $(B)
+	$(CC) -O1 $(OSFLAGS) $(DEPINC) -Iruntime -o $@ tools/test_touchpad.c -lm
+
+test-touchpad: $(B)/test_touchpad
+	$(B)/test_touchpad
+
+.PHONY: test-touchpad
+
+
 .PHONY: test-vibration
 
 $(B)/test_prof: tools/test_prof.c runtime/prof.c runtime/prof_sampler.c runtime/prof.h runtime/rt.h

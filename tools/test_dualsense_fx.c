@@ -54,19 +54,26 @@ int main(void) {
     int n = fake_step(pcm);
     static const char *const gname[G_COUNT] = {"none", "grass", "soil", "sand", "snow", "stone", "metal", "wood",
                                                "ice", "cloth", "bone", "water"};
-    Measure m[G_COUNT];
-    printf("%-6s %8s %9s %8s %6s\n", "ground", "ms", "centroid", "texture", "left");
+    // Each ground in full (an arrow striking it), and under Link's running feet (its texture only a touch: steps come
+    // several a second)
+    Measure m[G_COUNT], step[G_COUNT];
+    printf("%-6s %8s %9s %8s %6s %8s %8s\n", "ground", "ms", "centroid", "texture", "left", "step ms", "texture");
     for (int g = 0; g < G_COUNT; g++) {
-        Snd snd = {.fx = FX_STEP_RUN, .side = SIDE_L, .ground = (uint8_t)g, .rate = 48000};
-        Slot *s = slot_take();
-        assert(s);
-        int o = analyse(pcm, n, 48000, 20);
-        int len = make_impacts(&recipes[FX_STEP_RUN], &snd, o, s);
-        assert(len > 0);
-        m[g] = measure(s, len);
-        s->state = 0;
-        printf("%-6s %8.0f %8.0fHz %7.0f%% %5.0f%%\n", gname[g], m[g].ms, m[g].centroid, m[g].texture * 100, m[g].lean * 100);
+        for (int k = 0; k < 2; k++) {
+            int fx = k ? FX_STEP_RUN : FX_ARROW_HIT;
+            Snd snd = {.fx = (uint16_t)fx, .side = SIDE_L, .ground = (uint8_t)g, .rate = 48000};
+            Slot *s = slot_take();
+            assert(s);
+            int o = analyse(pcm, n, 48000, 20);
+            int len = make_impacts(&recipes[fx], &snd, o, s);
+            assert(len > 0);
+            (k ? step : m)[g] = measure(s, len);
+            s->state = 0;
+        }
+        printf("%-6s %8.0f %8.0fHz %7.0f%% %5.0f%% %8.0f %7.0f%%\n", gname[g], m[g].ms, m[g].centroid, m[g].texture * 100,
+               m[g].lean * 100, step[g].ms, step[g].texture * 100);
     }
+    fflush(stdout);  // (the table, before any check fails)
     // What each ground should feel like, against the others
     assert(m[G_METAL].ms > 2 * m[G_STONE].ms);                // metal rings on, stone stops dead
     assert(m[G_SAND].texture > m[G_STONE].texture);           // sand is a hail of grains
@@ -75,7 +82,12 @@ int main(void) {
     assert(m[G_ICE].centroid > m[G_GRASS].centroid);          // ice is high and glassy, grass low
     assert(m[G_STONE].centroid > m[G_SOIL].centroid);         // stone knocks higher than soil
     assert(m[G_WATER].ms > m[G_STONE].ms);                    // water swells
-    for (int g = 0; g < G_COUNT; g++) assert(m[g].lean > .65 && m[g].lean < .95);  // a left foot leans left, not alone
+    for (int g = 0; g < G_COUNT; g++) assert(step[g].lean > .65 && step[g].lean < .95);  // a left foot leans left, not alone
+    static const int soft[] = {G_GRASS, G_SAND, G_SNOW};  // (their long rustle: not under each step; snow keeps its creak)
+    for (int i = 0; i < 3; i++) {
+        int g = soft[i];
+        assert(step[g].texture < .5 * m[g].texture && step[g].ms < 170 && (g == G_SNOW || step[g].ms < .75 * m[g].ms));
+    }
     // A tick: short, high; a blast: long, low
     Slot *s = slot_take();
     Snd none = {.fx = FX_UI_DECIDE};

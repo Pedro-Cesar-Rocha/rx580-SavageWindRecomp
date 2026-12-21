@@ -1632,6 +1632,16 @@ static void tab_about(void) {
     opt_toggle("DualSense light bar", &g_settings.ds_lightbar, true,
                "The light bar shows what Link goes through: red when he is hurt or his hearts run low, a "
                "Guardian taking aim, his runes, fire, frost and shocks.");
+    opt_toggle("Touchpad gestures", &g_settings.touch_gestures, false,
+               "In play: swipe down to whistle. Swipe sideways on the upper half for the next or previous "
+               "weapon, on the lower half for the shield (with R2 held: bow and arrows); swipe up on the right "
+               "or left half for the next or previous rune. In menus, swipe left or right to change tab; on "
+               "the map, drag a finger to move the cursor, pinch to zoom and flick sideways to change tab. The "
+               "touchpad's click opens the map.");
+    opt_toggle("Share: pictures and clips", &g_settings.ps_share, false,
+               "On a PlayStation controller, tap Share for a picture (the screenshots folder); tap it twice to "
+               "save the last 30 seconds as a video with the Windows Game Bar (its background recording must "
+               "be on). The touchpad's click opens the map instead.");
     opt_toggle("Free camera with both sticks", &g_settings.freecam_sticks, true,
                "Clicking both sticks together turns the free camera on and off. Home on the keyboard always does. "
                "While it's on: F8 or d-pad up changes the filter, [ and ] or d-pad left and right the hour, F7 or "

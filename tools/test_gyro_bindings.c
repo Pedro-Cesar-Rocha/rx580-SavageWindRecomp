@@ -25,6 +25,9 @@ void vibration_update(SDL_Gamepad *p,bool f){(void)p;(void)f;abort();}
 void vibration_pad_closed(SDL_Gamepad *p){(void)p;}
 void dualsense_frame(bool menu){(void)menu;}
 bool dualsense_trigger_pulled(SDL_Gamepad *p,int s,int a,bool *o){(void)p,(void)s,(void)a,(void)o;return false;}
+bool touchpad_event(const SDL_Event *e) { (void)e; return false; }
+void touchpad_window(SDL_Window *w) { (void)w; }
+uint32_t touchpad_buttons(SDL_Gamepad *pad, uint32_t host) { (void)pad; return host; }
 bool menu_cursor_free(void){return false;}
 void motion_pads(SDL_Gamepad*u,SDL_Gamepad*const*p,int n){(void)u;(void)p;(void)n;}
 void motion_pad_removed(SDL_Gamepad*p){(void)p;abort();}

@@ -526,7 +526,7 @@ static void dl_flush(VkCommandBuffer cb) {  // (outside a pass) the transitions 
 // Tracked image b into layout l, recorded with the next dl_flush (the caller is outside a pass and flushes before the
 // use). The barrier also orders the image's earlier uses before its next ones.
 static void dl_to(TexBackend *b, int l) {
-    if (!dl_tracked(b) || b->dl == l) return;
+    if (!dl_tracked(b) || b->dl == l || !b->image) return;  // (no image: nothing to move, never a barrier naming none)
     if (dl_npend == 32) dl_flush(vk_cmd());
     dl_pend[dl_npend++] = (VkImageMemoryBarrier2){
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,

@@ -913,9 +913,31 @@ void rec_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayou
 }
 
 // ---- barriers: the dependency with its three barrier arrays after it (nothing chained: pNext must be NULL)
-CMD_ARGS(CmdPipelineBarrier2, VkDependencyInfo di;)  // then memory[], buffer[], image[] barriers
+CMD_ARGS(CmdPipelineBarrier2, VkDependencyInfo di; const void *caller;)  // then memory[], buffer[], image[] barriers
+void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di);
+// The barrier being handed to vkCmdPipelineBarrier2, for a crash inside the driver (0.7.2 merge: AMD read 0x50 there)
+static const CmdPipelineBarrier2Args *volatile barrier_cur;
+static void barrier_note(void) {
+    const CmdPipelineBarrier2Args *a = barrier_cur;
+    if (!a) return;
+    fprintf(stderr, "in vkCmdPipelineBarrier2 from rec_CmdPipelineBarrier2%+lld: %u memory, %u buffer, %u image barriers\n",
+            (long long)((uintptr_t)a->caller - (uintptr_t)(void *)rec_CmdPipelineBarrier2), a->di.memoryBarrierCount,
+            a->di.bufferMemoryBarrierCount, a->di.imageMemoryBarrierCount);
+    const VkMemoryBarrier2 *m = after(a, sizeof *a);
+    const VkBufferMemoryBarrier2 *b = after(m, a->di.memoryBarrierCount * sizeof *m);
+    const VkImageMemoryBarrier2 *im = after(b, a->di.bufferMemoryBarrierCount * sizeof *b);
+    for (uint32_t i = 0; i < a->di.bufferMemoryBarrierCount && i < 16; i++)
+        fprintf(stderr, "  buffer %p +%llu\n", (void *)b[i].buffer, (unsigned long long)b[i].offset);
+    for (uint32_t i = 0; i < a->di.imageMemoryBarrierCount && i < 32; i++)
+        fprintf(stderr, "  image %p aspect %#x layout %d -> %d, levels %u+%u layers %u+%u\n", (void *)im[i].image,
+                (unsigned)im[i].subresourceRange.aspectMask, (int)im[i].oldLayout, (int)im[i].newLayout,
+                im[i].subresourceRange.baseMipLevel, im[i].subresourceRange.levelCount, im[i].subresourceRange.baseArrayLayer,
+                im[i].subresourceRange.layerCount);
+}
 static void CmdPipelineBarrier2_run(const void *p) {
     const CmdPipelineBarrier2Args *a = p;
+    rt_crash_note = barrier_note;
+    barrier_cur = a;
     VkDependencyInfo di = a->di;
     const VkMemoryBarrier2 *m = after(a, sizeof *a);
     const VkBufferMemoryBarrier2 *b = after(m, di.memoryBarrierCount * sizeof *m);
@@ -924,8 +946,39 @@ static void CmdPipelineBarrier2_run(const void *p) {
     di.pBufferMemoryBarriers = di.bufferMemoryBarrierCount ? b : NULL;
     di.pImageMemoryBarriers = di.imageMemoryBarrierCount ? im : NULL;
     vkCmdPipelineBarrier2(a->cb, &di);
+    barrier_cur = NULL;
+}
+// A barrier naming no image or no buffer (VK_NULL_HANDLE): AMD's driver reads 0x50 from it and the process goes
+// (0.7.2 merge, a cutscene after an area's targets were made again). Such entries are left out and the caller logged,
+// as an offset from this function (llvm-symbolizer: rec_CmdPipelineBarrier2's address plus it).
+static const VkDependencyInfo *barrier_drop_null(const VkDependencyInfo *di, VkDependencyInfo *out, VkBufferMemoryBarrier2 *bb,
+                                                 VkImageMemoryBarrier2 *ib, uint32_t cap, const void *caller) {
+    bool bad = false;
+    for (uint32_t i = 0; i < di->bufferMemoryBarrierCount && !bad; i++) bad = !di->pBufferMemoryBarriers[i].buffer;
+    for (uint32_t i = 0; i < di->imageMemoryBarrierCount && !bad; i++) bad = !di->pImageMemoryBarriers[i].image;
+    if (!bad) return di;
+    static _Atomic int logged;
+    if (atomic_fetch_add(&logged, 1) < 16)
+        LOG("[vk] a barrier naming no image or buffer left out (caller rec_CmdPipelineBarrier2%+lld; %u buffer, %u image barriers)\n",
+            (long long)((uintptr_t)caller - (uintptr_t)(void *)rec_CmdPipelineBarrier2), di->bufferMemoryBarrierCount,
+            di->imageMemoryBarrierCount);
+    *out = *di;
+    uint32_t nb = 0, ni = 0;
+    for (uint32_t i = 0; i < di->bufferMemoryBarrierCount && nb < cap; i++)
+        if (di->pBufferMemoryBarriers[i].buffer) bb[nb++] = di->pBufferMemoryBarriers[i];
+    for (uint32_t i = 0; i < di->imageMemoryBarrierCount && ni < cap; i++)
+        if (di->pImageMemoryBarriers[i].image) ib[ni++] = di->pImageMemoryBarriers[i];
+    out->bufferMemoryBarrierCount = nb, out->pBufferMemoryBarriers = nb ? bb : NULL;
+    out->imageMemoryBarrierCount = ni, out->pImageMemoryBarriers = ni ? ib : NULL;
+    return out;
 }
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
+    VkDependencyInfo fixed;
+    VkBufferMemoryBarrier2 fb[64];
+    VkImageMemoryBarrier2 fi[64];
+    const void *caller = __builtin_return_address(0);
+    di = barrier_drop_null(di, &fixed, fb, fi, 64, caller);
+    if (!di->memoryBarrierCount && !di->bufferMemoryBarrierCount && !di->imageMemoryBarrierCount) return;
     if (on <= 0) { vkCmdPipelineBarrier2(cb, di); return; }
     if (di->pNext) FATAL("[vk] recorder: a chained dependency\n");
     for (uint32_t i = 0; i < di->memoryBarrierCount; i++) if (di->pMemoryBarriers[i].pNext) FATAL("[vk] recorder: a chained barrier\n");
@@ -937,6 +990,7 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
     CmdPipelineBarrier2Args *a = push(CmdPipelineBarrier2_run, sizeof *a, AL16(sm) + AL16(sb) + si);
     a->cb = cb;
     a->di = *di;
+    a->caller = caller;
     a->di.pMemoryBarriers = NULL; a->di.pBufferMemoryBarriers = NULL; a->di.pImageMemoryBarriers = NULL;
     uint8_t *m = after(a, sizeof *a);
     if (sm) memcpy(m, di->pMemoryBarriers, sm);

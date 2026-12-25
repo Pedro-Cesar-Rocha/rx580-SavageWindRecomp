@@ -1947,6 +1947,12 @@ bool vk_precompiled_cache_save(void) {
 }
 int vk_cache_save_every_ms(void) { return save_every_ms(); }
 
+// The whole cache is written each time (13 MB on NVIDIA, 160 on an Intel Iris Xe), so along the way in play it is only for
+// a lot of new pipelines (PC_SAVE_MANY: half a minute apart, two minutes while they keep coming) or for a few after
+// PC_SAVE_MS. On the way out it is always written: a crash loses the last few, which are made again. It went out every
+// 30 s for one new pipeline: 12 times in 55 minutes there, a second each and once 200 (#1644), 61 times in another log.
+#define PC_SAVE_MANY 200
+#define PC_SAVE_MS (10 * 60000)
 static void *pc_saver(void *arg) {
     (void)arg;
     for (;;) {
@@ -1955,9 +1961,11 @@ static void *pc_saver(void *arg) {
         vk_pso_flush();  // (exec.c: the pipeline list's new records)
         extern void vk_keylog_flush(void);
         vk_keylog_flush();  // (shaders.c: the shader key log's)
-        if (!atomic_load(&pc_new)) continue;
+        int news = atomic_load(&pc_new);
+        if (!news) continue;
         uint64_t now = SDL_GetTicks(), quiet = now - atomic_load(&pc_new_at), since = now - pc_saved_at;
-        if ((quiet >= 3000 && since >= 30000) || since >= 120000 || save_every_ms() > 0) vk_pipeline_cache_save_try();
+        bool due = quiet >= 3000 ? since >= (news >= PC_SAVE_MANY ? 30000 : PC_SAVE_MS) : news >= PC_SAVE_MANY && since >= 120000;
+        if (due || save_every_ms() > 0) vk_pipeline_cache_save_try();
     }
     return NULL;
 }

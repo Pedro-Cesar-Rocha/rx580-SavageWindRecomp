@@ -722,6 +722,16 @@ def _arrow_gravity(gen, a):
             f'  /* {a:#x}: ldr s1, [x20, #0x108] (arrow gravity) */')
 
 
+# When an arrow's fall starts (#425): the game tests once per update whether the arrow (x0) is past its bow's distance.
+# An update of the console's is up to 8 m of flight, so above 30 fps the fall started several metres early. At the test's
+# entry, runtime/hle/framepace.c rt_arrow_falls answers for the console's updates (-1: the game's own test, as at 30 fps).
+def _arrow_falls(gen, a):
+    assert _word(gen, a) == 0xf9403408, hex(_word(gen, a))  # ldr x8, [x0, #0x68]
+    return ('{ extern int rt_arrow_falls(uint64_t); int falls = rt_arrow_falls(c->x[0]); '
+            'if (falls >= 0) { c->x[0] = (uint32_t)falls; return; } c->x[8] = LD64(c->x[0] + 0x68); }'
+            f'  /* {a:#x}: ldr x8, [x0, #0x68] (does the arrow fall?) */')
+
+
 # Experimental glide decay (runtime/hle/framepace.c rt_glide_overspeed_dec). The paraglider's stick-gated update
 # subtracts its OverSpeedDec parameter from velocity +0x181c (0x7000c866f0) or +0x1824 (0x7000c867b4) once per guest
 # update with no time step, so above 30 fps a windbomb launch loses its momentum too soon. The two sites hold the same
@@ -953,6 +963,19 @@ def _snd_frame_floor(gen, a):
     return ('{ extern float rt_snd_frame_floor(void); union { uint32_t u; float f; } m = { .f = rt_snd_frame_floor() }; '
             'c->v[1] = m.u; }'
             f'  /* {a:#x}: fmov s1, #0.5 (sound frame: floor of the delta frame) */')
+
+
+# A sound told to fade out in some seconds (runtime/hle/framepace.c rt_snd_fade_frame, #1812): the game keeps the fade as
+# a whole number of frames, seconds / the sound frame's length in seconds (1.9.0 0x7001334c64), and what fades the sound
+# reads that number as 30ths of a second. The same at 30 fps, but at 120 every such fade took four times its length, and
+# a fast travel's loading screen waits for one. The frame's length is at least the console's 1/30 s for this count only.
+# The divide goes through rt_fdiv_s: fp_op_s is not declared in the AArch64 asm lift, so the game code failed to build
+# on a Mac.
+def _snd_fade_frames(gen, a):
+    assert _word(gen, a) == 0x1e201900, hex(_word(gen, a))  # fdiv s0, s8, s0
+    return ('{ extern float rt_snd_fade_frame(float); union { uint32_t u; float f; } s = { .u = (uint32_t)c->v[0] }; '
+            's.f = rt_snd_fade_frame(s.f); c->v[0] = s.u; } rt_fdiv_s(c, 0, 8, 0);'
+            f'  /* {a:#x}: fdiv s0, s8, s0 (a sound fade: seconds to 30ths) */')
 
 
 # The menus' speed (runtime/hle/framepace.c rt_gui_speed): once a frame the game stores its integer interval x 0.5 as
@@ -2281,6 +2304,7 @@ PATCHES = {
     'weather_forecast_publish': _weather_forecast_publish,
     'weather_hud_refresh': _weather_hud_refresh,
     'arrow_fall_gravity': _arrow_gravity,
+    'arrow_falls': _arrow_falls,
     'glide_overspeed_dec_181c': _glide_overspeed_dec,
     'glide_overspeed_dec_1824': _glide_overspeed_dec,
     'glide_overspeed_add_181c': _glide_overspeed_add,
@@ -2306,6 +2330,7 @@ PATCHES = {
     'phys_motion_tick': _phys_motion_tick,
     'phys_motion_tick_c': _phys_motion_tick,
     'snd_frame_floor': _snd_frame_floor,
+    'snd_fade_frames': _snd_fade_frames,
     'persp_matrix': _persp_matrix,
     'persp_matrix_offset': _persp_matrix_offset,
     'persp_unproject_y': _persp_unproject_y,

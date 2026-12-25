@@ -240,6 +240,11 @@ SITES = [
          '14000000/fc000000', 5),
     # arrows' fall (tools/patches.py _arrow_gravity): the load of the gravity added to an arrow's velocity per update
     Site('arrow_fall_gravity', 'code', 'bd410a81 1e212849 bd410e81 1e21280a 94000000/fc000000 36000000/fff8001f f9404288 2d400500', 0),
+    # when an arrow's fall starts (tools/patches.py _arrow_falls): the test of its flight that says it is past its bow's
+    # distance. The pattern holds the fields rt_arrow_falls reads (the distance, the start, the actor and its position; its
+    # speed, at +0xb4, is not in it)
+    Site('arrow_falls', 'code', 'f9403408 1e249001 bd400100 1e212000 54000009/ff00001f f9400408 bd411c01 bd412002 bd412403 '
+         'bd43a504 1e243821 bd43b505 bd43c506', 0),
     # Experimental glide decay (tools/patches.py _glide_overspeed_dec): the paraglider's stick-gated update subtracts
     # its OverSpeedDec parameter from velocity +0x181c / +0x1824 once per guest update, with no time step. The first
     # three words are identical at both sites; the store word tells them apart. `at` 2 is the fsub at +8.
@@ -296,6 +301,8 @@ SITES = [
     # the sound system's frame (tools/patches.py _snd_frame_floor): the delta frame, at least 0.5, its timers' step
     Site('snd_frame_floor', 'code', '1e2c1001 1e212000 1e204c28 94000000/fc000000 b4000000/ff00001f bd415660 '
          'aa0003f4 7e21d800', 0),
+    # a sound's fade out, seconds to a count of frames (tools/patches.py _snd_fade_frames): fdiv s0, s8, s0
+    Site('snd_fade_frames', 'code', '1e201900 1e3c1001 1e2c1002 91004260 1e202008 1e21ac41 1e212800 1e380001', 0),
     Site('gui_speed', 'code', 'bd0b2100 94000000/fc000000 f9400260 94000000/fc000000 52800020 94000000/fc000000 '
          'a9414ff4 a8c27bfd', 0),
     # MainShortCut's HoldShortCutBg: repair P_Capture_00's alpha after a fractional opening frame (#173).
@@ -888,6 +895,7 @@ OPTIONAL_GROUPS = [
     ('surf_contact', 'surf_boost_remove', 'surf_jump_request'),
     ('stale_actor_helper', 'stale_actor_helper2', 'stale_actor_kind', 'stale_actor_target', 'stale_actor_flag',
      'stale_actor_flag2', 'stale_actor_flag3', 'stale_actor_flag4', 'stale_actor_ai_msg'),
+    ('arrow_falls',),
     ('quick_menu_capture_alpha',),
     ('cjk_font_size', 'cjk_font_bin', 'cjk_font_quad', 'cjk_font_evict_width', 'cjk_font_evict_prev', 'cjk_font_evict_tail'),
     ('kf_angle',),
@@ -1138,6 +1146,7 @@ KNOWN = {
         'weather_forecast_publish': 0x70014294a8,
         'weather_hud_refresh': 0x7000ddc7ac,
         'arrow_fall_gravity': 0x70005ee734,
+        'arrow_falls': 0x70005efe10,
         'glide_overspeed_dec_181c': 0x7000c866f0,
         'glide_overspeed_dec_1824': 0x7000c867b4,
         'glide_overspeed_add_181c': 0x7000c86718,
@@ -1163,6 +1172,7 @@ KNOWN = {
         'phys_motion_tick': 0x700011f95c,
         'phys_motion_tick_c': 0x70001207cc,
         'snd_frame_floor': 0x7001551004,
+        'snd_fade_frames': 0x7001334c64,
         'persp_matrix': 0x7000eb4a50,
         'persp_matrix_offset': 0x7000eb4a58,
         'persp_unproject_y': 0x7000eb4b28,

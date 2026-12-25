@@ -1951,3 +1951,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "Nenhuma opção corresponde.")
 T("TAA strength", "Intensidade do TAA")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "Quanto dos quadros anteriores o TAA mistura. Menor: mais nítido. Maior: bordas mais estáveis. 0%: sem TAA.")
+T("Hybrid", "Híbrido")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "Híbrido: as bordas suaves e estáveis do TAA a um custo menor, com um filtro de bordas onde os quadros anteriores não servem.")

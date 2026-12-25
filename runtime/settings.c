@@ -263,11 +263,11 @@ bool settings_handheld_size(int *w, int *h) {
 }
 
 int settings_aa_row(void) {
-    return g_settings.antialias == AA_TAA ? AA_ROW_TAA : g_settings.antialias == AA_SMAA ? AA_ROW_SMAA
+    return g_settings.antialias == AA_HYBRID ? AA_ROW_HYBRID : g_settings.antialias == AA_TAA ? AA_ROW_TAA : g_settings.antialias == AA_SMAA ? AA_ROW_SMAA
          : g_settings.game_fxaa ? AA_ROW_FXAA : AA_ROW_OFF;
 }
 void settings_aa_row_set(int row) {
-    g_settings.antialias = row == AA_ROW_TAA ? AA_TAA : row == AA_ROW_SMAA ? AA_SMAA : AA_OFF;
+    g_settings.antialias = row == AA_ROW_HYBRID ? AA_HYBRID : row == AA_ROW_TAA ? AA_TAA : row == AA_ROW_SMAA ? AA_SMAA : AA_OFF;
     g_settings.game_fxaa = row == AA_ROW_FXAA;
 }
 
@@ -506,8 +506,9 @@ void settings_load(void) {
             if (sscanf(val, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 200 && w <= 16384 && h <= 16384)
                 g_settings.window_w = w, g_settings.window_h = h;
         }
-        else if (!strcmp(key, "antialias"))  // ("fxaa": SMAA now; "taa": Vulkan only)
-            g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "taa") ? AA_TAA_OR_SMAA : AA_SMAA;
+        else if (!strcmp(key, "antialias"))  // ("fxaa": SMAA now; "taa", "hybrid": Vulkan only)
+            g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "taa") ? AA_TAA_OR_SMAA
+                                 : !strcmp(val, "hybrid") ? AA_HYBRID_OR_SMAA : AA_SMAA;
         else if (!strcmp(key, "taa_strength")) {  // (percent)
             int p = atoi(val);
             g_settings.taa_strength = p < 0 ? 0 : p > 100 ? 100 : p;
@@ -1102,7 +1103,7 @@ bool settings_save_to(const char *path) {
         int r = g_settings.render_scale;
         fprintf(f, "render_scale = %d\n", rs[r >= 0 && r < RSCALE_COUNT ? r : RSCALE_100]);
     }
-    fprintf(f, "antialias = %s\n", g_settings.antialias == AA_TAA ? "taa" : g_settings.antialias == AA_SMAA ? "smaa" : "off");
+    fprintf(f, "antialias = %s\n", g_settings.antialias == AA_HYBRID ? "hybrid" : g_settings.antialias == AA_TAA ? "taa" : g_settings.antialias == AA_SMAA ? "smaa" : "off");
     fprintf(f, "taa_strength = %d\n", g_settings.taa_strength);
     fprintf(f, "game_fxaa = %d\n", g_settings.game_fxaa ? 1 : 0);
     fprintf(f, "wet_fix = %d\n", g_settings.wet_fix ? 1 : 0);

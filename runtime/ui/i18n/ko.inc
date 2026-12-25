@@ -1951,3 +1951,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "일치하는 옵션이 없습니다.")
 T("TAA strength", "TAA 강도")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA가 이전 프레임을 섞는 정도입니다. 낮을수록 선명하고, 높을수록 윤곽이 안정됩니다. 0%: TAA 없음.")
+T("Hybrid", "하이브리드")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "하이브리드: TAA의 매끄럽고 안정적인 가장자리를 더 적은 부하로 제공하며, 이전 프레임이 맞지 않는 곳에는 가장자리 필터를 사용합니다.")

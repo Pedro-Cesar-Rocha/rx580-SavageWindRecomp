@@ -127,7 +127,9 @@ bool rt_xess(void) { return g_settings.upscaler == UPSCALE_XESS && xess_usable()
 
 bool rt_dlss(void) { return g_settings.upscaler == UPSCALE_DLSS && upscaler_available(UPSCALE_DLSS); }
 
-bool rt_temporal(void) { return rt_antialias() == AA_TAA || rt_fsr3() || rt_dlss() || rt_xess(); }
+bool rt_hybrid(void) { return rt_antialias() == AA_HYBRID && !rt_temporal_upscaler(); }
+
+bool rt_temporal(void) { return rt_antialias() == AA_TAA || rt_antialias() == AA_HYBRID || rt_fsr3() || rt_dlss() || rt_xess(); }
 
 // quality modes, AMD's scale factors (per axis): Ultra Quality 1.3, Quality 1.5, Balanced 1.7, Performance 2.0,
 // Ultra Performance 3.0, Native 1.0 (FSR 3 / FSR 4). Dynamic is the frame-rate-following mode (see the governor
@@ -895,9 +897,12 @@ float rt_taa_strength(void) {
     return s < 0 ? 0 : s > 1 ? 1 : s;
 }
 // The jitter's share of its half a pixel each way: all of it but under TAA at a low strength (the upscalers need it whole)
-float rt_jitter_scale(void) { return rt_fsr3() || rt_dlss() || rt_xess() ? 1.0f : taa_strength_jitter(rt_taa_strength()); }
+float rt_jitter_scale(void) {
+    if (rt_hybrid()) return HYBRID_JITTER;
+    return rt_fsr3() || rt_dlss() || rt_xess() ? 1.0f : taa_strength_jitter(rt_taa_strength());
+}
 
-// Video > Anti-aliasing (settings.h AA_*). Test override: SAVAGEWIND_AA_AT=<frame>:<off|smaa|taa>,... from that
+// Video > Anti-aliasing (settings.h AA_*). Test override: SAVAGEWIND_AA_AT=<frame>:<off|smaa|taa|hybrid>,... from that
 // presented frame on (same-view A/B in one run).
 uint64_t renderer_present_count(void);
 int rt_antialias(void) {
@@ -909,7 +914,7 @@ int rt_antialias(void) {
         for (const char *e = getenv("SAVAGEWIND_AA_AT"); e && *e && n < 8;) {
             char name[16] = "";
             if (sscanf(e, "%llu:%15[^,]", &at[n], name) != 2) break;
-            mode[n++] = !strcmp(name, "taa") ? AA_TAA : !strcmp(name, "smaa") ? AA_SMAA : AA_OFF;
+            mode[n++] = !strcmp(name, "hybrid") ? AA_HYBRID : !strcmp(name, "taa") ? AA_TAA : !strcmp(name, "smaa") ? AA_SMAA : AA_OFF;
             e = strchr(e, ',');
             if (e) e++;
         }

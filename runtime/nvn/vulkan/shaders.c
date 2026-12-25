@@ -1593,6 +1593,102 @@ static const char *builtin_src(const char *name, int *stage) {
                "  o = vec4(max(rgb(res), vec3(0.0)) + (n - 0.5) * pc.wy.z, c4.a);\n"
                "}\n";
     }
+    // The Hybrid anti-aliasing (exec.c mvec_hybrid): taa_fast.frag's inputs and accumulation with less arithmetic. The
+    // history is held to the range of the pixel and its four neighbours in RGB (no YCoCg, no deviations). Only where it is
+    // off that range by more than a tenth of its brightest is more read: the four diagonal neighbours widen the range, last
+    // frame's pixel at this same place is tried in its stead, and where that is off too the new image counts for most of
+    // the pixel, its edges smoothed along their direction as FXAA does.
+    // r0-r2: a pixel's uv and depth to its place in last frame's picture (uv times w, w); j: the jitters' share of a drawn
+    // vector (uv), this frame's jitter (pixels); w: the weights of the left, right, upper and lower neighbour; k: a pixel
+    // (uv), 0 without a history of last frame's, else 1 + the frame's number (of 64: the dither's), one step of the
+    // target's format; l.x: 1 when a vector's .a is 1 - the depth it was drawn at (exec.c mvec_lean)
+    if (!strcmp(name, "hybrid.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return
+               "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D color_t;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D vec_t;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D depth_t;\n"
+               "layout(set = 0, binding = 3) uniform sampler2D hist_t;\n"
+               "layout(push_constant) uniform P { vec4 r0; vec4 r1; vec4 r2; vec4 j; vec4 w; vec4 k; vec4 l; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "vec3 history(vec2 sp, vec2 px) {\n"
+               "  vec2 tc = floor(sp - 0.5) + 0.5, f = sp - tc;\n"
+               "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w3 = f * f * (-0.5 + 0.5 * f);\n"
+               "  vec2 w12 = 1.0 - w0 - w3, t0 = (tc - 1.0) * px, t3 = (tc + 2.0) * px, t12 = (tc + 1.0 - w1 / w12) * px;\n"
+               "  float a = w12.x * w0.y, b = w0.x * w12.y, c = w12.x * w12.y, d = w3.x * w12.y, e = w12.x * w3.y;\n"
+               "  vec3 s = textureLod(hist_t, vec2(t12.x, t0.y), 0.0).rgb * a + textureLod(hist_t, vec2(t0.x, t12.y), 0.0).rgb * b +\n"
+               "           textureLod(hist_t, t12, 0.0).rgb * c + textureLod(hist_t, vec2(t3.x, t12.y), 0.0).rgb * d +\n"
+               "           textureLod(hist_t, vec2(t12.x, t3.y), 0.0).rgb * e;\n"
+               "  return s / (a + b + c + d + e);\n"
+               "}\n"
+               "#define C(x, y) textureLodOffset(color_t, uv, 0.0, ivec2(x, y)).rgb\n"
+               "float off_box(vec3 h, vec3 lo, vec3 hi) { vec3 d = abs(h - clamp(h, lo, hi)); return d.r + d.g + d.b; }\n"
+               "float lum(vec3 c) { return sqrt(dot(c, vec3(0.299, 0.587, 0.114))); }\n"
+               "void main() {\n"
+               "  vec2 px = pc.k.xy, uv = gl_FragCoord.xy * px;\n"
+               "  vec4 g0 = textureGather(depth_t, uv - 0.5 * px), g1 = textureGather(depth_t, uv + 0.5 * px);\n"
+               "  vec3 s = vec3(uv, g0.y);\n"
+               "  if (g0.w < s.z) s = vec3(uv - px, g0.w);\n"
+               "  if (g0.z < s.z) s = vec3(uv.x, uv.y - px.y, g0.z);\n"
+               "  if (g0.x < s.z) s = vec3(uv.x - px.x, uv.y, g0.x);\n"
+               "  if (g1.z < s.z) s = vec3(uv.x + px.x, uv.y, g1.z);\n"
+               "  if (g1.x < s.z) s = vec3(uv.x, uv.y + px.y, g1.x);\n"
+               "  if (g1.y < s.z) s = vec3(uv + px, g1.y);\n"
+               "  vec4 v = textureLod(vec_t, s.xy, 0.0);\n"
+               "  float zi = 1.0 - s.z;\n"
+               "  vec2 mv = vec2(-0.5, 0.5) * v.xy + pc.j.xy;\n"
+               "  if (pc.l.x > 0.5 ? v.a <= 0.0 || abs(v.a - zi) > 0.004 * zi + 2e-7 : v.a <= 0.5) {\n"
+               "    vec4 p = vec4(s, 1.0);\n"
+               "    mv = vec2(dot(pc.r0, p), dot(pc.r1, p)) / dot(pc.r2, p) - s.xy;\n"
+               "    v.z = 0.0;\n"
+               "  }\n"
+               "  vec4 c4 = textureLod(color_t, uv, 0.0);\n"
+               "  vec3 c0 = c4.rgb, cn = C(0, -1), cw = C(-1, 0), ce = C(1, 0), cs = C(0, 1);\n"
+               "  vec3 lo = min(min(min(cn, cs), min(cw, ce)), c0), hi = max(max(max(cn, cs), max(cw, ce)), c0);\n"
+               "  vec3 res = clamp(c0 * (1.0 - pc.w.x - pc.w.y - pc.w.z - pc.w.w) + cw * pc.w.x + ce * pc.w.y + cn * pc.w.z + cs * pc.w.w, lo, hi);\n"
+               "  vec2 ruv = uv + mv, mp = abs(mv) / px;\n"
+               "  float far = max(mp.x, mp.y);\n"
+               "  bool have = pc.k.z > 0.5 && ruv == clamp(ruv, vec2(0.0), vec2(1.0));\n"
+               "  vec3 h = res;\n"
+               "  float bad = 9.0;\n"
+               "  if (have) {\n"
+               "    h = far < 0.02 || far > 12.0 ? textureLod(hist_t, ruv, 0.0).rgb : history(ruv / px, px);\n"
+               "    bad = off_box(h, lo, hi);\n"
+               "  }\n"
+               "  float alpha = max(mix(0.08, 0.2, clamp(far * 0.125, 0.0, 1.0)), 0.5 * clamp(v.z, 0.0, 1.0)), lim = 0.1 * (hi.r + hi.g + hi.b) + 0.006;\n"
+               "  if (bad > lim) {\n"
+               "    vec3 a = C(-1, -1), b = C(1, -1), c = C(-1, 1), d = C(1, 1);\n"
+               "    lo = min(min(min(a, b), min(c, d)), lo), hi = max(max(max(a, b), max(c, d)), hi);\n"
+               "    if (have) {\n"
+               "      bad = off_box(h, lo, hi);\n"
+               "      if (bad > lim && far > 0.5) {\n"
+               "        vec3 h2 = textureLod(hist_t, uv, 0.0).rgb;\n"
+               "        float b2 = off_box(h2, lo, hi);\n"
+               "        if (b2 < bad) h = h2, bad = b2;\n"
+               "      }\n"
+               "    }\n"
+               "    float rej = clamp(bad / lim - 1.0, 0.0, 1.0);\n"
+               "    if (rej > 0.0) {\n"
+               "      alpha = mix(alpha, have ? 0.6 : 1.0, rej);\n"
+               "      vec4 q = vec4(lum(a), lum(b), lum(c), lum(d));\n"
+               "      float mn = min(min(q.x, q.y), min(q.z, q.w)), mm = max(max(q.x, q.y), max(q.z, q.w));\n"
+               "      if (mm - mn > max(0.03, mm * 0.125)) {\n"
+               "        vec2 dir = vec2((q.z + q.w) - (q.x + q.y), (q.x + q.z) - (q.y + q.w));\n"
+               "        dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + 0.02), vec2(-4.0), vec2(4.0)) * px;\n"
+               "        vec2 u = uv + pc.j.zw * px;\n"
+               "        vec3 ra = 0.5 * (textureLod(color_t, u - dir * 0.1667, 0.0).rgb + textureLod(color_t, u + dir * 0.1667, 0.0).rgb);\n"
+               "        vec3 rb = ra * 0.5 + 0.25 * (textureLod(color_t, u - dir * 0.5, 0.0).rgb + textureLod(color_t, u + dir * 0.5, 0.0).rgb);\n"
+               "        float y = lum(rb);\n"
+               "        res = mix(res, y < mn || y > mm ? ra : rb, rej);\n"
+               "      }\n"
+               "    }\n"
+               "  }\n"
+               "  res = mix(clamp(h, lo, hi), res, alpha);\n"
+               "  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * pc.k.z, vec2(0.06711056, 0.00583715))));\n"
+               "  o = vec4(res + (n - 0.5) * pc.k.w, c4.a);\n"
+               "}\n";
+    }
     // Motion vectors for the pixels no draw gave one (exec.c mvec_fill): t0 the object vectors (begin_pass's motion
     // target, alpha 1 where written), t1 the scene depth. Those pixels get the camera's motion: this frame's NDC from
     // their position and depth, taken by m (the previous frame's view-projection * the inverse of this frame's) to the

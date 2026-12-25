@@ -367,7 +367,7 @@ static void capture_metadata(void) {
     int dd = g_settings.draw_distance >= 0 && g_settings.draw_distance < DRAWDIST_COUNT ? g_settings.draw_distance : 0;
     int aa = rt_antialias();
     const char *aa_s = rt_temporal_upscaler() ? rt_temporal_upscaler_name()
-                     : aa == AA_TAA ? "TAA" : aa == AA_SMAA ? "SMAA"
+                     : aa == AA_HYBRID ? "Hybrid" : aa == AA_TAA ? "TAA" : aa == AA_SMAA ? "SMAA"
                      : g_settings.game_fxaa ? "FXAA" : "Off";
     snprintf(g_snap.settings_summary, sizeof g_snap.settings_summary,
              "Upscaler: %s | AA: %s | Shadows: %s | Draw distance: %s",

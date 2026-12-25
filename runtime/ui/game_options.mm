@@ -207,7 +207,7 @@ int upscale_mode_count(void) { return (int)(sizeof k_modes_order / sizeof k_mode
 #ifdef SW_METAL
 const char *const k_aa[] = {"Off", "SMAA"};
 #else
-const char *const k_aa[] = {"Off", "FXAA", "SMAA", "TAA"};  // (settings.h AA_ROW_*)
+const char *const k_aa[] = {"Off", "FXAA", "SMAA", "TAA", "Hybrid"};  // (settings.h AA_ROW_*)
 #endif
 const char *const k_aniso[] = {"Off", "2x", "4x", "8x", "16x"};  // (settings anisotropy 0..4)
 const char *const k_tex_lod[] = {"Default", "Sharp", "Sharper", "Ultra"};  // (settings tex_lod_bias 0..3)

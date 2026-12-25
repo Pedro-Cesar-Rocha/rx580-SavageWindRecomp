@@ -36,10 +36,11 @@ bool fsr3_upscaler_enabled(void);  // FSR 3 / 4 upscaling offered (SAVAGEWIND_FS
 void rt_world_projection(float out[4]);
 // The scene's render size in pixels (vulkan/exec.c: its motion target), for the jitter's sub-pixel offsets
 void rt_jitter_set_size(uint32_t w, uint32_t h);
+bool rt_hybrid(void);  // Video > Anti-aliasing Hybrid, and no temporal upscaler in its place
 // SAVAGEWIND_JITTER=1: the world camera's projection moved by a sub-pixel jitter each game frame (rt_persp_offset)
 bool rt_jitter_on(void);
 float rt_taa_strength(void);  // Video > TAA strength, 0 (rt_antialias: off) .. 1
-float rt_jitter_scale(void);  // the jitter's share of its full width (under 1: TAA at a low strength)
+float rt_jitter_scale(void);  // the jitter's share of its full width (under 1: Hybrid, TAA at a low strength)
 bool rt_pause_link_flipped(void);  // ... and the pause menu's Link is drawn to the other side, to be flipped (rt_persp_offset)
 bool rt_mirror(void);    // Gameplay > Mirrored world: flips the scene render target horizontally
 int rt_antialias(void);  // Video > Anti-aliasing (settings.h AA_*), or SAVAGEWIND_AA_AT's

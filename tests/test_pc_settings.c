@@ -93,6 +93,18 @@ int main(int argc, char **argv) {
     g_settings.ach_progress_popups = !g_settings.ach_progress_popups;
     g_settings.manual_reward_claim = !g_settings.manual_reward_claim;
     g_settings.contact_shadows = g_settings.contact_shadows ? 0 : 50;
+    // Anti-aliasing: each row is its own choice, saved and read back
+    const __typeof__(g_settings) keep = g_settings;  // (a load applies the environment's overrides again)
+    for (int i = 0; i < AA_ROW_COUNT; i++) {
+        settings_aa_row_set(i);
+        assert(settings_aa_row() == i && g_settings.game_fxaa == (i == AA_ROW_FXAA));
+        settings_save();
+        settings_aa_row_set(AA_ROW_OFF);
+        g_loaded = false;
+        settings_load();
+        assert(settings_aa_row() == i);
+    }
+    g_settings = keep;
     settings_save();
     const bool keep_tone_mapper = g_settings.tone_mapper;  // (the presets set it; the next boot checks the toggle)
     // Potato: no grass, no lens flare, AMD CAS at 80%; another preset brings grass and the flare back

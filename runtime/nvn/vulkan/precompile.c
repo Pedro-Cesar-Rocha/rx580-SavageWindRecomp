@@ -573,7 +573,7 @@ static int add_mvec_jobs(Jobs *J, const SaSet *set) {
         const SaProgram *g = &set->programs[i];
         if (g->cs < 0 && g->vs >= 0 && g->fs >= 0 && gbuffer_fs(set->shaders[g->fs].code)) gb_vs[g->vs] = true;
     }
-    const bool lean = rt_antialias() == AA_TAA && !rt_temporal_upscaler();  // (exec.c mvec_lean)
+    const bool lean = rt_antialias() >= AA_TAA && !rt_temporal_upscaler();  // (exec.c mvec_lean)
     int n0 = J->n;
     for (int i = 0; i < n0; i++) {
         Job j = J->jobs[i];  // (a copy: add_job may move J->jobs)

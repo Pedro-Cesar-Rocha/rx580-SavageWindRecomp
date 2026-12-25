@@ -274,6 +274,10 @@ Video > Rendering > **TAA strength**, with TAA on (`taa_strength` in `savagewind
 default). Lower keeps less of the past frames: sharper, with more shimmer. Higher is steadier and softer. The speed is the
 same from 1 to 100; 0 is no TAA at all.
 
+Or choose **Hybrid** in Video > Rendering > **Anti-aliasing** (`antialias = hybrid`; Vulkan): the same jittered camera and
+motion vectors as TAA with a lighter filter, which smooths the edges of the new frame where the past ones do not fit. Its
+stills shimmer less than TAA's at 60%, for a little less GPU time. It has no strength to set.
+
 ### Which GPU does it use? Can I choose?
 
 See [Choosing the GPU](#choosing-the-gpu).

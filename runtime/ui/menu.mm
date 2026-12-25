@@ -907,7 +907,7 @@ static int vram_estimate_mb(void) {
     int rt_mb = (int)lroundf(260.0f * px * px);
     static const int shadow_mb[SHADOW_COUNT] = {24, 45, 100, 400, 6};  // Console, High, Ultra, Extreme(Savage), Potato
     int sm = g_settings.shadow_res >= 0 && g_settings.shadow_res < SHADOW_COUNT ? shadow_mb[g_settings.shadow_res] : 24;
-    int aa_mb = g_settings.antialias == AA_TAA ? 80 : g_settings.antialias == AA_SMAA ? 30 : 0;
+    int aa_mb = g_settings.antialias >= AA_TAA ? 80 : g_settings.antialias == AA_SMAA ? 30 : 0;
     int fg_mb = g_settings.frame_gen ? 150 : 0;
     int text_mb = g_settings.sharper_text == 4 ? 160 : g_settings.sharper_text == 2 ? 40 : 0;
     int menu_mb = g_settings.sharper_menus == 4 ? 120 : g_settings.sharper_menus == 2 ? 30 : 0;
@@ -1320,12 +1320,13 @@ static void tab_display(void) {
                "blends only along them, so textures stay sharp. Most useful with an upscaler.");
 #else
     {   // (the TAA sentence on its own: the first one keeps its translations)
-        static const char *aa[] = {"Off", "FXAA", "SMAA", "TAA"};  // (settings.h AA_ROW_*)
+        static const char *aa[] = {"Off", "FXAA", "SMAA", "TAA", "Hybrid"};  // (settings.h AA_ROW_*)
         static std::string d;
         d = std::string(tr("FXAA: the game's own, as on the console: cheap, a little soft.")) + " " + std::string(tr("Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the "
                            "edges and blends only along them, so textures stay sharp. Most useful with an upscaler.")) +
             " " + tr("TAA: blends each frame with the ones before it, following the game's motion, so edges stay "
-                     "smooth and stop shimmering; slightly softer, use it with Sharpening.");
+                     "smooth and stop shimmering; slightly softer, use it with Sharpening.") +
+            " " + tr("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.");
         if (rt_temporal_upscaler()) {  // (FSR 3 / 4, XeSS, DLSS smooth edges themselves: the row shows the upscaler, greyed)
             const char *one[] = {rt_temporal_upscaler_name()};
             int z = 0;
@@ -3143,7 +3144,7 @@ static void perf_overlay_draw(ImGuiIO &io, float scale) {
     }
     // (FSR 3 / 4 and DLSS anti-alias the scene themselves: the setting does nothing then)
     int aa = rt_antialias();
-    line += std::string(" | ") + tr("Anti-aliasing") + ": " + (rt_temporal_upscaler() ? tr(rt_temporal_upscaler_name()) : aa == AA_TAA ? tr("TAA") : aa == AA_SMAA ? tr("SMAA") : g_settings.game_fxaa ? "FXAA" : tr("Off"));
+    line += std::string(" | ") + tr("Anti-aliasing") + ": " + (rt_temporal_upscaler() ? tr(rt_temporal_upscaler_name()) : aa == AA_HYBRID ? tr("Hybrid") : aa == AA_TAA ? tr("TAA") : aa == AA_SMAA ? tr("SMAA") : g_settings.game_fxaa ? "FXAA" : tr("Off"));
     ImGui::TextDisabled("%s", line.c_str());
     line.clear();
 #ifndef SW_METAL

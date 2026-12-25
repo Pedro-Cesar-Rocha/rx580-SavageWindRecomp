@@ -1955,3 +1955,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "Нет подходящих параметров.")
 T("TAA strength", "Сила TAA")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "Сколько предыдущих кадров подмешивает TAA. Меньше: чётче. Больше: стабильнее края. 0%: без TAA.")
+T("Hybrid", "Гибридное")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "Гибридное: гладкие и устойчивые края, как у TAA, при меньших затратах; там, где прошлые кадры не подходят, работает фильтр краёв.")

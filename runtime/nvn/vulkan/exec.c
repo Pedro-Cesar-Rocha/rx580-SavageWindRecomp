@@ -2469,7 +2469,7 @@ static int taa_kind(void) {
 // filter takes it only where that is still the scene's: elsewhere something was drawn over it, which gets the camera's.
 // An object that starts to move has the camera's vector for that one frame. SAVAGEWIND_MVEC_LEAN=0: every draw writes.
 static bool mvec_sole_taa(void) {
-    return rt_antialias() == AA_TAA && !rt_temporal_upscaler() && taa_kind() == 2 && mvec_view_enabled() == 0 &&
+    return (rt_hybrid() || (rt_antialias() == AA_TAA && !rt_temporal_upscaler())) && taa_kind() == 2 && mvec_view_enabled() == 0 &&
            !mvec_camera_only() && !mvec_for_framegen();
 }
 static bool mvec_lean(void) {
@@ -4755,6 +4755,8 @@ typedef struct Prog {
     ShaderInfo *vi, *fi;
     struct Prog *hdr;           // (hdr.c) the HDR tonemap variant of this program, made once; draws use it after scene_post
     bool hdr_tried;             // (the variant was attempted: no retry every frame when it is not ours)
+    struct Prog *plain;         // (plain_prog) the scene composite without its FXAA, one read of the scene
+    bool plain_tried;
     struct Prog *grade[2];      // (scene_post's colour grading in the composite) its graded variants: [1] with the LUT
     bool grade_tried[2];
     bool is_grade;              // this program is such a variant: its push constants are the grade's (grade_fuse)
@@ -4789,6 +4791,8 @@ typedef struct Prog {
 // (scene_post, grade_prog) the colour grading done in the scene composite: this draw takes the graded variant, the
 // grade's parameters and LUT
 static struct { bool on; float pc[16]; VkImageView lut; bool failed; } grade_fuse;
+static Prog *plain_prog(Prog *pr);
+#define FXAA_PLAY 0x058188a1db3e22e9ull  // the game's scene composite in play, its FXAA in it (fxaa_shader)
 VkImageView vk_exec_grade_lut(void) { return grade_fuse.lut; }  // (exec_desc.c: GRADE_LUT_BINDING)
 
 static void prog_index_sets(Prog *p) {
@@ -8145,7 +8149,7 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
 // everywhere. The pause menu's composite uses FXAA 3.11's quality version instead (the edge search along the edge),
 // with the same early exit on the same two constants. The shaders by their [draw] fs hash (game 1.9.0).
 static bool fxaa_shader(uint64_t fs_hash) {
-    return fs_hash == 0x058188a1db3e22e9ull  // in play: console FXAA
+    return fs_hash == FXAA_PLAY              // in play: console FXAA
         || fs_hash == 0x0a849327680eee9full; // the pause menu: quality FXAA
 }
 static bool fxaa_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
@@ -10715,6 +10719,9 @@ static void draw_(CmdRec *r, bool indexed) {
         grade_fuse.on = false;
         Prog *gp = grade_prog(pr, grade_fuse.lut != VK_NULL_HANDLE);
         if (gp) pr = gp;
+    } else if (g_cur_fs_hash == FXAA_PLAY && (!g_settings.game_fxaa || rt_temporal_upscaler())) {
+        Prog *pp = plain_prog(pr);
+        if (pp) pr = pp;
     }
     if (pr->hdr && (vk_hdr_game_enabled() || !g_settings.tone_mapper || bloom_needs_shader)) pr = pr->hdr;  // (the game's tonemap draw: HDR, tone mapper off, or adjustable bloom)
     fg_draw(pr, r);
@@ -12629,6 +12636,46 @@ static Prog *grade_prog(Prog *pr, bool lut) {
     return h;
 }
 
+// ---- The scene composite with the game's FXAA off: BOTW's shader still read the scene five times a pixel to find that no
+// edge passes the thresholds fxaa_patch gives it. This variant is what is left of it then: the centre sample.
+// SAVAGEWIND_PLAIN_COMPOSITE=0: the game's shader, as before.
+static Prog *plain_prog(Prog *pr) {
+    if (pr->plain) return pr->plain;
+    if (pr->plain_tried || !pr->fi || !pr->fi->msl || pr->fi->hdr) return NULL;
+    pr->plain_tried = true;
+    if (getenv("SAVAGEWIND_PLAIN_COMPOSITE") && !atoi(getenv("SAVAGEWIND_PLAIN_COMPOSITE"))) return NULL;
+    const char *msl = pr->fi->msl, *mainp = strstr(msl, "\nvoid main() {");
+    if (!mainp || !strstr(msl, "uniform sampler2D t0;") || !strstr(msl, "in vec4 v0;") || !strstr(msl, "out vec4 c0;")) return NULL;
+    static const char body[] = "\nvoid main() { c0 = texture(t0, v0.xy); }\n";
+    size_t a = (size_t)(mainp - msl);
+    char *src = malloc(a + sizeof body);
+    ShaderInfo *fi = malloc(sizeof *fi);
+    Prog *h = calloc(1, sizeof *h);
+    if (!src || !fi || !h) { free(src); free(fi); free(h); return NULL; }
+    memcpy(src, msl, a);
+    memcpy(src + a, body, sizeof body);
+    *fi = *pr->fi;
+    fi->msl = src;
+    h->vi = pr->vi;
+    h->fi = fi;
+    memcpy(h->code, pr->code, sizeof h->code);
+    memcpy(h->cmax, pr->cmax, sizeof h->cmax);
+    h->vkey = pr->vkey;
+    h->fkey = pr->fkey;
+    h->vs_uses_vid = pr->vs_uses_vid;
+    atomic_store(&h->state, 0);
+    compile_program(h);
+    if (atomic_load(&h->state) != 1) {
+        LOG("[post] the plain scene composite failed to compile (fs %llx): the game's stays\n", (unsigned long long)pr->code[1]);
+        free(src);
+        free(fi);
+        free(h);
+        return NULL;
+    }
+    LOG("[post] the scene composite without its FXAA reads the scene once (fs %llx)\n", (unsigned long long)pr->code[1]);
+    return pr->plain = h;
+}
+
 // ---- The 3D scene at the scene -> final image composite: DLSS or FSR 1 (Video > Upscaler) and AMD CAS sharpening (Video >
 // Sharpening), on the 3D image only, before the game draws its HUD over it. The 3D scene's targets are at the internal
 // resolution (textures.c RS_SCENE), the final image at the window's (RS_OUT), and the game's composite draw would
@@ -13681,6 +13728,7 @@ static TexBackend *dlss_scene(VkCommandBuffer cb, TexBackend *color, uint32_t ow
 // Video > Anti-aliasing TAA, mvec_taa's output for the scene t in *taa_t / *taa (scene_post goes on from it).
 static TexBackend *mvec_taa(VkCommandBuffer cb, TexBackend *b, uint64_t frame);
 static TexBackend *mvec_taa_fast(VkCommandBuffer cb, TexBackend *b, uint64_t frame, const float m[16], const float mjit[2]);
+static TexBackend *mvec_hybrid(VkCommandBuffer cb, TexBackend *b, uint64_t frame, const float m[16], const float mjit[2]);
 static TexBackend *taa_img;  // (this frame's TAA output, of the scene taa_tex)
 static NvnTexture *taa_tex;
 static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend **taa) {
@@ -13706,12 +13754,12 @@ static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend 
             mvec_filled = frame;
             vk_end_pass();
             VkCommandBuffer cb = vk_cmd();
-            bool taa_on = rt_antialias() == AA_TAA && !rt_fsr3() && !rt_xess() && !dlss_wanted();  // (FSR 3, XeSS, DLSS: their own)
+            bool taa_on = (rt_antialias() == AA_TAA || rt_antialias() == AA_HYBRID) && !rt_fsr3() && !rt_xess() && !dlss_wanted();  // (FSR 3, XeSS, DLSS: their own)
             // (the TAA that makes the camera's vectors itself, and nobody else to take them: no mvec_fill pass)
             bool fast = taa_on && mvec_sole_taa();
             if (fast) {
                 mvec_vectors_img = NULL;
-                taa_img = mvec_taa_fast(cb, b, frame, m, jit);
+                taa_img = rt_hybrid() ? mvec_hybrid(cb, b, frame, m, jit) : mvec_taa_fast(cb, b, frame, m, jit);
                 taa_tex = t;
                 if (taa_img) *taa = taa_img, *taa_t = t;
                 return false;
@@ -13830,6 +13878,76 @@ static TexBackend *mvec_taa_fast(VkCommandBuffer cb, TexBackend *b, uint64_t fra
     gp_mark(cb, "post taa end");
     last = frame;
     lw = w, lh = h;
+    return hist[c];
+}
+
+// Video > Anti-aliasing Hybrid (shaders.c hybrid.frag): mvec_taa_fast's inputs, images and place, another filter. That one
+// spends most of its time on arithmetic, not on memory (on an RX 580 at 2560x1440 it takes 0.62 ms, this one 0.52, and
+// reading and writing the image alone 0.16): this one clamps the history to the picture around the pixel as it is, in RGB,
+// and does the rest of the work only where the history did not fit, where it puts an edge filter of this frame in its place.
+static TexBackend *mvec_hybrid(VkCommandBuffer cb, TexBackend *b, uint64_t frame, const float m[16], const float mjit[2]) {
+    TexBackend *db = mvec_depth ? vk_tex(mvec_depth, false) : NULL, *mt = mvec_target_img;
+    uint32_t w = b->width, h = b->height;
+    if (!mt || !mt->image || mt->width != w || mt->height != h || !db || !db->image || db->width != w || db->height != h) return NULL;
+    float jit[2], nr, fr, fov;
+    if (!mvec_camera_now(jit, &nr, &fr, &fov)) return NULL;
+    static uint64_t last = ~0ull;
+    static uint32_t lw, lh;
+    static VkFormat lf;
+    static int n;
+    const bool ten = b->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || b->format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    const VkFormat hf = ten ? b->format : VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool valid = last != ~0ull && last + 1 == frame && w == lw && h == lh && hf == lf;
+    last = frame, lw = w, lh = h, lf = hf;
+    TexBackend *hist[2] = {post_image(11, w, h, hf), post_image(12, w, h, hf)};
+    int c = n, p = n ^ 1;
+    n ^= 1;
+    const float flip = nvn_window_origin() == 0 ? -1.0f : 1.0f;
+    const bool gl_depth = nvn_depth_mode() == 0;
+    float pc[32] = {0};
+    // 0-11: a pixel's uv and depth to where that point was in the last frame's picture (its uv times w, w), the jitters
+    // taken out: m between the uv's and the game's clip space (y up, times flip) on either side
+    const float ju = 0.5f * mjit[0], jv = -0.5f * mjit[1] * flip;
+    float q[4][4];  // m's rows for (u, v, depth, 1)
+    for (int k = 0; k < 4; k++) {
+        const float *a = &m[k * 4];
+        q[k][0] = 2 * a[0], q[k][1] = -2 * flip * a[1], q[k][2] = gl_depth ? 2 * a[2] : a[2];
+        q[k][3] = a[3] - a[0] + flip * a[1] - (gl_depth ? a[2] : 0);
+    }
+    for (int k = 0; k < 4; k++) {
+        pc[k] = 0.5f * q[0][k] + (0.5f + ju) * q[3][k];
+        pc[4 + k] = -0.5f * flip * q[1][k] + (0.5f + jv) * q[3][k];
+        pc[8 + k] = q[3][k];
+    }
+    // 12-15: the jitters' share of a drawn vector (uv), this frame's jitter in pixels (y down); 16-19: the weights of the
+    // left, right, upper and lower neighbour (mvec_taa_fast's; the pixel's own is the rest); 20, 21: a pixel; 22: the
+    // frame's number (of 64; 0: no history); 23: a step of the target's; 24: 1 when a vector's .a is 1 - depth (mvec_lean)
+    const float J[2] = {jit[0] * (float)w * 0.5f, -jit[1] * flip * (float)h * 0.5f};
+    pc[12] = ju, pc[13] = jv, pc[14] = J[0], pc[15] = J[1];
+    float l[2][3];
+    for (int a = 0; a < 2; a++)
+        for (int i = 0; i < 3; i++) {
+            float x = (float)(i - 1) - J[a], x2 = x * x < 4.0f ? x * x : 4.0f, e = 0.4f * x2 - 1.0f, f = 0.25f * x2 - 1.0f;
+            l[a][i] = (25.0f / 16.0f * e * e - 9.0f / 16.0f) * (f * f);
+        }
+    const float n4[4] = {l[0][0] * l[1][1], l[0][2] * l[1][1], l[0][1] * l[1][0], l[0][1] * l[1][2]};
+    const float sum = l[0][1] * l[1][1] + n4[0] + n4[1] + n4[2] + n4[3];
+    for (int i = 0; i < 4; i++) pc[16 + i] = n4[i] / sum;
+    pc[20] = 1.0f / (float)w, pc[21] = 1.0f / (float)h;
+    pc[22] = valid ? 1.0f + (float)(frame & 63) : 0.0f;
+    pc[23] = ten ? 1.0f / 1023.0f : 0.0f;
+    pc[24] = mvec_lean() ? 1.0f : 0.0f;
+    static const VkComponentMapping id = {0};
+    VkImageView in[] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT), post_view(mt),
+                        vk_image_view(db, VK_IMAGE_VIEW_TYPE_2D, db->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT),
+                        post_view(hist[p])};
+    if (mvec_layout != VK_IMAGE_LAYOUT_GENERAL) mvec_target_to(cb, mt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+    post_l.src[0] = dl_sample(cb, b), post_l.src[1] = mvec_layout, post_l.src[2] = dl_sample(cb, db);
+    post_l.src[3] = VK_IMAGE_LAYOUT_GENERAL;
+    post_l.on = true;
+    post_pass_pc(cb, "hybrid.frag", in, 4, hist[c], pc, sizeof pc, false);
+    vk_full_barrier(cb);
+    gp_mark(cb, "post hybrid end");
     return hist[c];
 }
 

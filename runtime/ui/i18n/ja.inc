@@ -1951,3 +1951,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "一致する設定はありません。")
 T("TAA strength", "TAAの強さ")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAAが過去のフレームを混ぜる量です。低いほど鮮明、高いほど輪郭が安定します。0%：TAAなし。")
+T("Hybrid", "ハイブリッド")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "ハイブリッド：TAAの滑らかで安定した輪郭をより低い負荷で実現します。過去のフレームが合わない部分には輪郭フィルターを使います。")

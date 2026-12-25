@@ -30,18 +30,22 @@ enum { UPQ_ULTRA = 0, UPQ_QUALITY = 1, UPQ_BALANCED = 2, UPQ_PERFORMANCE = 3, UP
        UPQ_NATIVE = 5, UPQ_DYNAMIC = 6, UPQ_COUNT };
 // TAA (Vulkan): the game's own motion vectors (vulkan/mvec.c) and a jittered camera (output_scale.c rt_jitter_on)
 // blend each frame with the ones before it (vulkan/exec.c mvec_taa)
-enum { AA_OFF = 0, AA_SMAA = 1, AA_TAA = 2 };
+// Hybrid (Vulkan): the same inputs, a cheaper filter, with an edge filter of the new frame where the past does not fit
+// (vulkan/exec.c mvec_hybrid)
+enum { AA_OFF = 0, AA_SMAA = 1, AA_TAA = 2, AA_HYBRID = 3 };
 enum { TAA_STRENGTH_DEFAULT = 60 };  // (percent: the TAA as it was before the option)
-// Video > Anti-aliasing's row: the game's own FXAA (game_fxaa) is one of its choices, never on with SMAA or TAA
-enum { AA_ROW_OFF, AA_ROW_FXAA, AA_ROW_SMAA, AA_ROW_TAA, AA_ROW_COUNT };
+// Video > Anti-aliasing's row: the game's own FXAA (game_fxaa) is one of its choices, never on with the others
+enum { AA_ROW_OFF, AA_ROW_FXAA, AA_ROW_SMAA, AA_ROW_TAA, AA_ROW_HYBRID, AA_ROW_COUNT };
 int settings_aa_row(void);
 void settings_aa_row_set(int row);
 // Video > Render scale: 50%, 75%, 100% (the window's size), 125%, 133% (1440 lines from a 1080-line window), 150%, 200%
 enum { RSCALE_50 = 0, RSCALE_75 = 1, RSCALE_100 = 2, RSCALE_125 = 3, RSCALE_133 = 4, RSCALE_150 = 5, RSCALE_200 = 6, RSCALE_COUNT };
 #ifdef SW_METAL
 #define AA_TAA_OR_SMAA AA_SMAA
+#define AA_HYBRID_OR_SMAA AA_SMAA
 #else
 #define AA_TAA_OR_SMAA AA_TAA
+#define AA_HYBRID_OR_SMAA AA_HYBRID
 #endif
 // Shadow resolution (Video > Shadow resolution; runtime/nvn/output_scale.c shadow_map_size): the sun's shadow maps at
 // the console's size (BOTW: 896 x 896) or made bigger, for sharper shadows at some GPU time.

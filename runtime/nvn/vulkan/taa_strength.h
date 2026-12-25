@@ -1,6 +1,7 @@
 // Video > TAA strength: what 1% to 100% of it (s 0.01 .. 1; 0 is no TAA, rt_antialias) mean for the filter and the
 // camera's jitter (tests/test_taa_strength.c)
 #pragma once
+#define HYBRID_JITTER 1.0f  // (Anti-aliasing Hybrid's jitter: taa_strength_jitter's unit)
 #include <math.h>
 
 #include "../../settings.h"  // TAA_STRENGTH_DEFAULT

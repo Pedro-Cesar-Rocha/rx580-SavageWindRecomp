@@ -1951,3 +1951,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "没有匹配的选项。")
 T("TAA strength", "TAA 强度")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA 混合过去帧的程度。越低越清晰，越高边缘越稳定。0%：不使用 TAA。")
+T("Hybrid", "混合")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "混合：以更低的开销获得 TAA 平滑稳定的边缘，在过去的帧不适用的地方使用边缘滤镜。")

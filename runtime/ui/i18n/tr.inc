@@ -1934,3 +1934,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "Eşleşen seçenek yok.")
 T("TAA strength", "TAA gücü")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA'nın önceki karelerden ne kadar kattığı. Düşük: daha keskin. Yüksek: daha sabit kenarlar. %0: TAA yok.")
+T("Hybrid", "Hibrit")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "Hibrit: TAA'nın pürüzsüz ve sabit kenarları daha düşük maliyetle; önceki karelerin uymadığı yerlerde kenar filtresi kullanılır.")

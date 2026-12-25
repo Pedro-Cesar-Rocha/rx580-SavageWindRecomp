@@ -1951,3 +1951,5 @@ T("Type part of an option's name, for example \"camera\". Choosing a result open
 T("No option matches.", "ไม่มีตัวเลือกที่ตรงกัน")
 T("TAA strength", "ความแรงของ TAA")
 T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA ผสมเฟรมก่อนหน้ามากเพียงใด ต่ำ: คมชัดกว่า สูง: ขอบนิ่งกว่า 0%: ไม่ใช้ TAA")
+T("Hybrid", "ไฮบริด")
+T("Hybrid: TAA's smooth, steady edges at a lower cost, with an edge filter where the past frames don't fit.", "ไฮบริด: ขอบเรียบและนิ่งแบบ TAA โดยใช้ทรัพยากรน้อยกว่า และใช้ตัวกรองขอบในจุดที่เฟรมก่อนหน้าใช้ไม่ได้")

@@ -64,6 +64,8 @@ uint64_t rt_log_bytes, g_heap_max;
 void (*rt_setup_crash_note)(void);
 void rt_log_capped(void) {}
 void plat_thread_background(void) {}
+int rt_antialias(void) { return 0; }
+bool rt_temporal_upscaler(void) { return false; }
 const char *rt_data_root(void) { return dir; }
 bool rt_resource(const char *name, const char *dev, char *out, size_t n) { return false; }
 void vk_cache_path(char *out, size_t n, const char *name) { snprintf(out, n, "%s/%s", dir, name); }

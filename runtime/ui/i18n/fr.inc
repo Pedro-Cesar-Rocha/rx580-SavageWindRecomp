@@ -1950,4 +1950,4 @@ T("Finds an option of any page by its name or description.", "Trouve une option 
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "Écrivez une partie du nom d'une option, par exemple « caméra ». Choisir un résultat ouvre sa page.")
 T("No option matches.", "Aucune option ne correspond.")
 T("TAA strength", "Intensité du TAA")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "Part des images précédentes que le TAA mélange. Plus bas : plus net. Plus haut : contours plus stables. La vitesse est la même.")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "Part des images précédentes que le TAA mélange. Plus bas : plus net. Plus haut : contours plus stables. 0 % : pas de TAA.")

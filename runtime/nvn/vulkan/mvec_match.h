@@ -28,6 +28,7 @@ typedef struct {
     uint8_t inst_stream[MVEC_INST];
     uint32_t inst_off[MVEC_INST], inst_size[MVEC_INST];
     uint64_t hash;  // of its inputs: the constants its vertex shader reads (but the camera block's matrices) and instanced streams
+    uint64_t own;   // the same but the scene's material constants (slot 5: the wind and the time)
 } MvecRec;
 
 // How far apart two fingerprints are: the mean relative difference of their values (0 equal, 1 unrelated); values

@@ -1954,4 +1954,4 @@ T("Finds an option of any page by its name or description.", "Находит п�
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "Введите часть названия параметра, например «камера». Выбор результата открывает его страницу.")
 T("No option matches.", "Нет подходящих параметров.")
 T("TAA strength", "Сила TAA")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "Сколько предыдущих кадров подмешивает TAA. Меньше: чётче. Больше: стабильнее края. Скорость та же.")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "Сколько предыдущих кадров подмешивает TAA. Меньше: чётче. Больше: стабильнее края. 0%: без TAA.")

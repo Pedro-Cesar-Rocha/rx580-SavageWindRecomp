@@ -69,6 +69,8 @@ typedef struct {
     uint32_t ncolor, samples, w, h;
     float sx, sy;
     int mvec;
+    bool mv_lean;    // (mvec >= 0) mvec_lean() when the pass began: asked at every draw
+    float mip_bias;  // the LOD bias of its material textures, 0 with no jitter (scene_mip_bias): asked at every texture
     uint64_t key;
     uint8_t detached;
     uint64_t serial;       // passes begun

@@ -31,7 +31,7 @@ enum { UPQ_ULTRA = 0, UPQ_QUALITY = 1, UPQ_BALANCED = 2, UPQ_PERFORMANCE = 3, UP
 // TAA (Vulkan): the game's own motion vectors (vulkan/mvec.c) and a jittered camera (output_scale.c rt_jitter_on)
 // blend each frame with the ones before it (vulkan/exec.c mvec_taa)
 enum { AA_OFF = 0, AA_SMAA = 1, AA_TAA = 2 };
-enum { TAA_STRENGTH_DEFAULT = 6 };  // (tenths: 60%, the TAA as it was before the option)
+enum { TAA_STRENGTH_DEFAULT = 60 };  // (percent: the TAA as it was before the option)
 // Video > Anti-aliasing's row: the game's own FXAA (game_fxaa) is one of its choices, never on with SMAA or TAA
 enum { AA_ROW_OFF, AA_ROW_FXAA, AA_ROW_SMAA, AA_ROW_TAA, AA_ROW_COUNT };
 int settings_aa_row(void);
@@ -125,7 +125,7 @@ typedef struct {
     int upscaler;        // UPSCALE_*: Off (render at the window's size), or render smaller and scale up
     int upscale_quality; // UPQ_*: the upscaler's mode (how much smaller it renders)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
-    int taa_strength;    // TAA's strength, 1 (10%) .. 10 (100%): how much of the past frames it keeps (vulkan/taa_strength.h)
+    int taa_strength;    // TAA's strength, 0 (no TAA) .. 100 %: how much of the past frames it keeps (vulkan/taa_strength.h)
     bool game_fxaa;      // the game's own FXAA, in its scene -> final image composite (vulkan/exec.c fxaa_patch)
     bool wet_fix;        // Video > Wet grass fix: tames the white glare of rain in sunshine (maxwell/translate.c maxwell_wet_lighting)
     // Video > Ray tracing (nvn/vulkan/raytrace.c). rt and the two effects: from the next start, as the game's passes'

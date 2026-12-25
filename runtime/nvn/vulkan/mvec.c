@@ -28,7 +28,10 @@
 // T reads or resets W's state only after mvec_sync (W has done everything handed on and is idle): at a new frame, for
 // the cameras at the composite. W reads guest memory after T handed the draw on, so T also syncs before it changes
 // memory a pending draw reads (mvec_guest_write, exec.c guest_copy_flush) and at the end of each command list.
-// SAVAGEWIND_MVEC_THREAD=0 (or fewer than 6 logical processors): no thread, the work is done at the commit.
+// SAVAGEWIND_MVEC_THREAD=0 (or fewer than 4 processors): no thread, the work is done at the commit. It was 6: but the
+// game runs on one logical processor per core on 4 cores with SMT (plat_cpu_placement), and there the work, 0.6 us a
+// draw and 1.5 ms a frame, was on the very thread that limits the frame rate (i3-10105F with an RX 580, 1440p: TAA 104.5
+// fps, 107.8 with the thread, SMAA 107; the slowest 1% of the frames as without TAA).
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -69,7 +72,6 @@ typedef struct {
 static Slot slots[MVEC_SLOTS];
 static int cur = -1, prev = -1;  // (T) slots of the frame being recorded and of the one before it
 static int w_cur = -1, w_prev = -1;  // (W) the same, of the frame whose draws it is doing
-static uint64_t cur_frame = ~0ull;
 static Dedupe dedupe[DEDUPE];
 static Index prev_index[INDEX], ord_index[INDEX];
 // Bumped each frame: the tables' entries of other frames count as empty (clearing ~1 MB of tables took 0.1-0.2 ms a frame)
@@ -98,6 +100,7 @@ static struct {  // since the last log line
     uint64_t masked;  // blended effects drawn into the reactive mask
     uint64_t loose;   // matched by shaders and vertex buffers (prev_match_loose)
     uint64_t still;   // matched draws whose inputs did not change (mvec_still)
+    uint64_t sway;    // matched draws only the wind moved, far away (sways_far)
     uint64_t drawn;   // matched draws that moved but whose vertex shader samples a texture the GPU draws (w_draw)
     uint64_t frames, draws, matched, repeated, unmatched, dropped, cb_bytes, inst_bytes, copied, dedupe_hits, max_used, motion,
         cameras;    // frames with a valid camera (camera_finish)
@@ -277,12 +280,12 @@ static void log_stats(uint64_t frame) {
     if (every <= 0 || ++mstat.frames < (uint64_t)every) return;
     double f = (double)mstat.frames;
     LOG("[mvec] frame %llu: %.0f scene draws a frame, matched %.1f%% (%.0f with a repeated key, %.1f%% drawn with motion), "
-        "unmatched %.0f, %.0f matched without their index buffer, %.0f still, %.0f moved but read a drawn texture, "
+        "unmatched %.0f, %.0f matched without their index buffer, %.0f still, %.0f moved but read a drawn texture, %.0f swayed far away, "
         "not recorded %.0f; inputs %.0f KB constants + %.0f KB instance data a frame, %.0f KB copied (%.0f copies "
         "shared); history slot at most %.1f MB used of %.1f; camera found in %.0f%% of the frames; %.1f effects a frame in "
         "the reactive mask\n",
         (unsigned long long)frame, mstat.draws / f, mstat.draws ? 100.0 * mstat.matched / mstat.draws : 0.0, mstat.repeated / f,
-        mstat.draws ? 100.0 * mstat.motion / mstat.draws : 0.0, mstat.unmatched / f, mstat.loose / f, mstat.still / f, mstat.drawn / f, mstat.dropped / f, mstat.cb_bytes / f / 1024, mstat.inst_bytes / f / 1024, mstat.copied / f / 1024,
+        mstat.draws ? 100.0 * mstat.motion / mstat.draws : 0.0, mstat.unmatched / f, mstat.loose / f, mstat.still / f, mstat.drawn / f, mstat.sway / f, mstat.dropped / f, mstat.cb_bytes / f / 1024, mstat.inst_bytes / f / 1024, mstat.copied / f / 1024,
         mstat.dedupe_hits / f, mstat.max_used / 1048576.0, cur >= 0 ? slots[cur].cap / 1048576.0 : 0.0,
         100.0 * mstat.cameras / f, mstat.masked / f);
     for (int g = 0; g < 2; g++)
@@ -337,7 +340,6 @@ static int32_t prev_match(MvecRec *r);
 #define RELAX() ((void)0)
 #endif
 typedef union { MvecHead h; MvecCb cb[4]; MvecInst in[2]; } Cell;
-static Cell *mq;
 static uint32_t (*res)[MVEC_PUSH / 4];
 static _Alignas(64) struct { _Atomic uint32_t v; char pad[60]; } q_head;  // cells published by T
 static _Alignas(64) struct { _Atomic uint32_t cells, draws; char pad[56]; } q_done;  // done by W
@@ -350,11 +352,18 @@ static _Alignas(64) struct {  // T's own
     MvecDrawIn in;   // the draw being described (mvec_draw_begin)
     char pad[64];
 } tq;
-static uint32_t w_dseq;  // (W) draws done so far
-static int threaded = -1;  // 1: W does the work, 0: T at the commit
+static _Alignas(64) struct { uint32_t v; char pad[60]; } w_dseq;  // (W) draws done so far
+// What T reads at every draw and W hardly ever writes, on a line of its own: among W's other statics each read waited
+// for the line to come back from W's core
+static _Alignas(64) struct {
+    int threaded;         // 1: W does the work, 0: T at the commit, -1: not started
+    _Atomic int asleep;   // W sleeps (q_wake)
+    uint64_t cur_frame;   // (T) the frame being recorded
+    Cell *mq;             // the ring
+    char pad[40];
+} q_t = {.threaded = -1, .cur_frame = ~0ull};
 static pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t q_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic int q_asleep;
 // W spins this long for the next draw before it sleeps (T hands one on every ~2 us in a scene pass, and a sleeping W
 // costs T a wake-up syscall)
 static uint64_t q_spin_ns = 200000;
@@ -365,15 +374,15 @@ static void w_frame(const MvecHead *h);
 static void w_draw(const MvecDrawIn *d, uint32_t *pc);
 // W: the entry at cell c; how many cells it is
 static uint32_t w_process(uint32_t c) {
-    const MvecHead *h = &mq[c & (MQ - 1)].h;
+    const MvecHead *h = &q_t.mq[c & (MQ - 1)].h;
     if (h->kind) { w_frame(h); return 1; }
     MvecDrawIn d;
     d.h = *h;
     uint32_t n = 1;
-    for (uint32_t k = 0; k < d.h.ncb; k += 4, n++) memcpy(&d.cb[k], &mq[(c + n) & (MQ - 1)], sizeof(Cell));
-    for (uint32_t k = 0; k < d.h.ninst; k += 2, n++) memcpy(&d.in[k], &mq[(c + n) & (MQ - 1)], sizeof(Cell));
-    w_draw(&d, res[w_dseq & (RES - 1)]);
-    w_dseq++;
+    for (uint32_t k = 0; k < d.h.ncb; k += 4, n++) memcpy(&d.cb[k], &q_t.mq[(c + n) & (MQ - 1)], sizeof(Cell));
+    for (uint32_t k = 0; k < d.h.ninst; k += 2, n++) memcpy(&d.in[k], &q_t.mq[(c + n) & (MQ - 1)], sizeof(Cell));
+    w_draw(&d, res[w_dseq.v & (RES - 1)]);
+    w_dseq.v++;
     return n;
 }
 
@@ -387,20 +396,21 @@ static void *w_run(void *arg) {
             uint64_t t0 = plat_now_ns();
             for (unsigned i = 1; h == t; i++) {
                 RELAX();
+                if (i & 15) continue;  // (each look takes the line T writes for every draw away from its core)
                 h = atomic_load_explicit(&q_head.v, memory_order_acquire);
                 if (!(i & 63) && plat_now_ns() - t0 > q_spin_ns) break;
             }
         }
         if (h == t) {
             pthread_mutex_lock(&q_mu);
-            atomic_store_explicit(&q_asleep, 1, memory_order_seq_cst);
+            atomic_store_explicit(&q_t.asleep, 1, memory_order_seq_cst);
             while ((h = atomic_load_explicit(&q_head.v, memory_order_seq_cst)) == t) pthread_cond_wait(&q_cv, &q_mu);
-            atomic_store_explicit(&q_asleep, 0, memory_order_relaxed);
+            atomic_store_explicit(&q_t.asleep, 0, memory_order_relaxed);
             pthread_mutex_unlock(&q_mu);
         }
         while (t != h) {
             t += w_process(t);
-            atomic_store_explicit(&q_done.draws, w_dseq, memory_order_release);
+            atomic_store_explicit(&q_done.draws, w_dseq.v, memory_order_release);
             atomic_store_explicit(&q_done.cells, t, memory_order_release);
         }
     }
@@ -408,75 +418,83 @@ static void *w_run(void *arg) {
 }
 
 static void q_init(void) {
-    mq = calloc(MQ, sizeof *mq);
+    q_t.mq = calloc(MQ, sizeof *q_t.mq);
     res = calloc(RES, sizeof *res);
-    if (!mq || !res) FATAL("[mvec] out of memory\n");
+    if (!q_t.mq || !res) FATAL("[mvec] out of memory\n");
+    const int cpus = plat_cpu_count();
+    if (cpus < 6) q_spin_ns = 20000;  // (no processor to spare for a long wait)
     if (getenv("SAVAGEWIND_MVEC_SPIN")) q_spin_ns = (uint64_t)atol(getenv("SAVAGEWIND_MVEC_SPIN")) * 1000;
     const char *e = getenv("SAVAGEWIND_MVEC_THREAD");
-    threaded = 0;
-    if (e ? atoi(e) != 0 : plat_cpu_count() >= 6) {
+    q_t.threaded = 0;
+    if (e ? atoi(e) != 0 : cpus >= 4) {
         pthread_t th;
         int rc = pthread_create(&th, NULL, w_run, NULL);
         if (rc) LOG("[mvec] thread: could not start (error %d): the work stays on the queue thread\n", rc);
-        else pthread_detach(th), threaded = 1;
+        else pthread_detach(th), q_t.threaded = 1;
     }
-    LOG("[mvec] motion vectors: %s\n", threaded ? "on a thread of their own" : "on the queue thread");
+    LOG("[mvec] motion vectors: %s\n", q_t.threaded ? "on a thread of their own" : "on the queue thread");
+}
+
+// Wakes W if it sleeps
+static inline void q_wake(void) {
+    if (__builtin_expect(!atomic_load_explicit(&q_t.asleep, memory_order_relaxed), 1)) return;
+    pthread_mutex_lock(&q_mu);
+    pthread_cond_signal(&q_cv);
+    pthread_mutex_unlock(&q_mu);
 }
 
 // T: hands tq.in on (its head, and the buffers and streams it counts)
 static void q_put(void) {
-    if (threaded < 0) q_init();
+    if (q_t.threaded < 0) q_init();
     const MvecDrawIn *d = &tq.in;
     uint32_t n = cells_of(&d->h);
     while (tq.w + n - tq.done > MQ) {  // (W is behind by the whole ring: a short wait)
         tq.done = atomic_load_explicit(&q_done.cells, memory_order_acquire);
-        if (tq.w + n - tq.done > MQ) RELAX();
+        if (tq.w + n - tq.done > MQ) q_wake(), RELAX();
     }
     uint32_t c = tq.w;
-    mq[c++ & (MQ - 1)].h = d->h;
-    for (uint32_t k = 0; k < d->h.ncb; k += 4) memcpy(&mq[c++ & (MQ - 1)], &d->cb[k], sizeof(Cell));
-    for (uint32_t k = 0; k < d->h.ninst; k += 2) memcpy(&mq[c++ & (MQ - 1)], &d->in[k], sizeof(Cell));
-    if (!threaded) {
+    q_t.mq[c++ & (MQ - 1)].h = d->h;
+    for (uint32_t k = 0; k < d->h.ncb; k += 4) memcpy(&q_t.mq[c++ & (MQ - 1)], &d->cb[k], sizeof(Cell));
+    for (uint32_t k = 0; k < d->h.ninst; k += 2) memcpy(&q_t.mq[c++ & (MQ - 1)], &d->in[k], sizeof(Cell));
+    if (!q_t.threaded) {
         tq.w += w_process(tq.w);
         tq.done = tq.w;
-        atomic_store_explicit(&q_done.draws, w_dseq, memory_order_release);
+        atomic_store_explicit(&q_done.draws, w_dseq.v, memory_order_release);
         atomic_store_explicit(&q_done.cells, tq.w, memory_order_release);
         return;
     }
     tq.w = c;
-    atomic_store_explicit(&q_head.v, c, memory_order_seq_cst);
-    if (atomic_load_explicit(&q_asleep, memory_order_seq_cst)) {
-        pthread_mutex_lock(&q_mu);
-        pthread_cond_signal(&q_cv);
-        pthread_mutex_unlock(&q_mu);
-    }
+    // (no fence between the two: it waited for the cells' lines to come from W's core, at every draw. T may so miss that W
+    // goes to sleep just now; the next draw sees it, and who waits for W calls q_wake until it is done)
+    atomic_store_explicit(&q_head.v, c, memory_order_release);
+    q_wake();
 }
 
 void mvec_sync(void) {
-    if (threaded <= 0 || tq.done == tq.w) return;
+    if (q_t.threaded <= 0 || tq.done == tq.w) return;
     if ((tq.done = atomic_load_explicit(&q_done.cells, memory_order_acquire)) == tq.w) return;
     SW_ZONE("mvec sync");
     uint32_t d;  // (what W has done, not tq.w again: T may have handed more on since, when the game's thread waits here)
-    while ((d = atomic_load_explicit(&q_done.cells, memory_order_acquire)) != tq.w) RELAX();
+    while ((d = atomic_load_explicit(&q_done.cells, memory_order_acquire)) != tq.w) q_wake(), RELAX();
     tq.done = d;
 }
 
 void mvec_guest_write(uint64_t lo, uint64_t hi) {
-    if (threaded <= 0 || tq.done == tq.w) return;
+    if (q_t.threaded <= 0 || tq.done == tq.w) return;
     tq.done = atomic_load_explicit(&q_done.cells, memory_order_acquire);
     for (uint32_t i = tq.done; i != tq.w;) {
-        const MvecHead *h = &mq[i & (MQ - 1)].h;
+        const MvecHead *h = &q_t.mq[i & (MQ - 1)].h;
         uint32_t c = i + 1;
         i += cells_of(h);
         if (h->kind) continue;
         bool hit = false;
         for (uint32_t k = 0; k < h->ncb && !hit; k++) {
-            const MvecCb *b = &mq[(c + k / 4) & (MQ - 1)].cb[k & 3];
+            const MvecCb *b = &q_t.mq[(c + k / 4) & (MQ - 1)].cb[k & 3];
             hit = b->addr < hi && lo < b->addr + b->size;
         }
         c += (h->ncb + 3u) / 4;
         for (uint32_t k = 0; k < h->ninst && !hit; k++) {
-            const MvecInst *m = &mq[(c + k / 2) & (MQ - 1)].in[k & 1];
+            const MvecInst *m = &q_t.mq[(c + k / 2) & (MQ - 1)].in[k & 1];
             hit = m->addr < hi && lo < m->addr + (m->size ? m->size : 8ull << 20);
         }
         if (hit) { mvec_sync(); return; }
@@ -486,7 +504,7 @@ void mvec_guest_write(uint64_t lo, uint64_t hi) {
 void mvec_resolve(uint32_t seq, uint32_t pc[MVEC_PUSH / 4]) {
     if ((int32_t)(atomic_load_explicit(&q_done.draws, memory_order_acquire) - seq) <= 0) {
         SW_ZONE("mvec resolve wait");
-        while ((int32_t)(atomic_load_explicit(&q_done.draws, memory_order_acquire) - seq) <= 0) RELAX();
+        while ((int32_t)(atomic_load_explicit(&q_done.draws, memory_order_acquire) - seq) <= 0) q_wake(), RELAX();
     }
     memcpy(pc, res[seq & (RES - 1)], MVEC_PUSH);
     atomic_store_explicit(&r_seen.v, seq, memory_order_relaxed);
@@ -502,7 +520,7 @@ static void frame_begin(uint64_t frame) {
     }
     int last = cur;
     cur = (int)(frame % MVEC_SLOTS);
-    cur_frame = frame;
+    q_t.cur_frame = frame;
     Slot *s = &slots[cur];
     vk_wait_seq(s->seq);  // (MVEC_SLOTS frames ago: long done in practice)
     if (!s->buf || s->grow > s->cap) slot_alloc(s, s->grow > HIST_START ? s->grow : HIST_START);
@@ -694,8 +712,7 @@ static uint32_t copy_in(uint64_t addr, uint64_t size, uint64_t gen, bool share, 
 }
 
 MvecDrawIn *mvec_draw_begin(uint64_t frame) {
-    if (!mvec_enabled()) return NULL;
-    if (frame != cur_frame) frame_begin(frame);
+    if (frame != q_t.cur_frame) frame_begin(frame);
     tq.in.h.kind = 0;
     return &tq.in;
 }
@@ -715,7 +732,7 @@ static _Atomic uint32_t *moved_slot(uint64_t key) { return &moved_at[(key * 0x9E
 
 bool mvec_moved_lately(void) {
     uint32_t at = atomic_load_explicit(moved_slot(draw_key(&tq.in.h)), memory_order_relaxed);
-    return at && (uint32_t)cur_frame - at < MOVED_FRAMES;
+    return at && (uint32_t)q_t.cur_frame - at < MOVED_FRAMES;
 }
 
 uint32_t mvec_draw_commit(void) {
@@ -736,6 +753,33 @@ uint32_t mvec_draw_commit(void) {
     uint32_t seq = tq.dw++;
     q_put();
     return seq;
+}
+
+// Whether draw r differs from its match p only by the wind and is far from the camera: a tree that stands, its own
+// matrix (slot 4) and the rest as they were, the scene's material constants (slot 5) not. 540 of the 572 draws that moved
+// on the Great Plateau with Link standing were these, most over 80 m away, where the sway of a frame is a small part of a
+// pixel (1 cm at 40 m: 0.4 at 2560x1440); their vectors cost an RX 580 0.26 ms a frame. The default TAA takes the
+// camera's for them. SAVAGEWIND_MVEC_SWAY=<m>: from how far (default 40; -1: never)
+#define WIND_SLOT 5
+#define WIND_SIZE 768
+static bool sways_far(const MvecDrawIn *d, const MvecRec *r, const MvecRec *p) {
+    static float dist = -2;
+    if (dist < -1) {
+        const char *e = getenv("SAVAGEWIND_MVEC_SWAY");
+        dist = e && *e ? (float)atof(e) : 40.0f;
+        if (!(dist >= 0)) dist = -1;
+    }
+    if (dist < 0 || !(d->h.flags & MVEC_LEAN) || r->own != p->own || d->h.ncb < 3 || r->ncb < 3 || r->nfeat < 12) return false;
+    if (d->cb[0].slot != 3 || !d->cb[0].addr || d->cb[0].size < 48 || r->cb_slot[1] != 4 || r->cb_size[1] < 48 ||
+        r->cb_slot[2] != WIND_SLOT || r->cb_size[2] != WIND_SIZE)
+        return false;
+    float v[12], t = 0;  // (the camera block starts with the view, 3x4: the object's position in it)
+    memcpy(v, (const void *)(uintptr_t)d->cb[0].addr, sizeof v);
+    for (int i = 0; i < 12; i += 4) {
+        float q = v[i] * r->feat[3] + v[i + 1] * r->feat[7] + v[i + 2] * r->feat[11] + v[i + 3];
+        t += q * q;
+    }
+    return t > dist * dist;
 }
 
 // W: one draw: its record, its copies, its match, and its push constants (pc: mflag, then the match's constant buffer
@@ -766,6 +810,7 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
         uint32_t off = copy_in(m->addr, size, d->h.gen, false, NULL, false, &ch);  // (rewritten in place: never shared across draws)
         if (off == UINT32_MAX) goto full;
         r->hash = mix(r->hash, ch);
+        r->own = mix(r->own, ch);
         if (!inst0) inst0 = m;
         r->inst_stream[r->ninst] = (uint8_t)m->index;
         r->inst_off[r->ninst] = off;
@@ -780,6 +825,7 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
         uint32_t off = copy_in(d->cb[k].addr, d->cb[k].size, d->h.gen, true, rows, sl == 3, &ch);
         if (off == UINT32_MAX) goto full;
         r->hash = mix(r->hash, mix(d->cb[k].slot, ch));
+        if (d->cb[k].slot != WIND_SLOT) r->own = mix(r->own, mix(d->cb[k].slot, ch));
         // (too small for the fingerprint: a distant tree group's map cell. As the camera turned, one cell's trees matched
         // another's by key2 and got a vector of thousands of units)
         if (d->cb[k].size < 48 && d->cb[k].slot != 3) key2 = mix(key2, mix(d->cb[k].slot, ch));
@@ -857,6 +903,7 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
     static int drawn = -1;
     if (drawn < 0) drawn = !getenv("SAVAGEWIND_MVEC_DRAWN") || atoi(getenv("SAVAGEWIND_MVEC_DRAWN")) != 0;
     if ((d->h.flags & MVEC_DRAWN_TEXTURE) && drawn) { mstat.drawn++; return; }
+    if (sways_far(d, r, p)) { mstat.sway++; return; }
     for (int k = 0; k < r->ncb; k++) {
         int j = -1;
         for (int m = 0; m < p->ncb; m++) if (p->cb_slot[m] == r->cb_slot[k]) j = m;

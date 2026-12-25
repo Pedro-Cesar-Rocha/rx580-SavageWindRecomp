@@ -949,18 +949,19 @@ void build_items(void) {
                                 : tr("Smooths jagged edges. Best at a lower resolution.");
     };
     // TAA's strength (vulkan/taa_strength.h): without TAA the row has one value, Off, greyed; the strength stays stored
-    v.push_back(choice(P_VIDEO_ADV, "TAA strength", "How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.",
-                       [](const Item &) { return rt_antialias() == AA_TAA && !rt_temporal_upscaler() ? 10 : 1; },
+    static const auto taa_row_on = [] { return g_settings.antialias == AA_TAA && !rt_temporal_upscaler(); };
+    v.push_back(choice(P_VIDEO_ADV, "TAA strength", "How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.",
+                       [](const Item &) { return taa_row_on() ? 101 : 1; },
                        [](const Item &, int x) {
                            static std::string s;
-                           s = rt_antialias() == AA_TAA && !rt_temporal_upscaler() ? pct((x + 1) * 10) : std::string(tr("Off"));
+                           s = taa_row_on() ? pct(x) : std::string(tr("Off"));
                            return s.c_str();
                        },
-                       [](const Item &) { return rt_antialias() == AA_TAA && !rt_temporal_upscaler() ? g_settings.taa_strength - 1 : 0; },
+                       [](const Item &) { return taa_row_on() ? g_settings.taa_strength : 0; },
                        [](const Item &, int x) {
-                           if (rt_antialias() == AA_TAA && !rt_temporal_upscaler()) g_settings.taa_strength = x + 1;
-                       }, TAA_STRENGTH_DEFAULT - 1));
-    v.back().value_off = [](const Item &, int) { return rt_antialias() != AA_TAA || rt_temporal_upscaler(); };
+                           if (taa_row_on()) g_settings.taa_strength = x;
+                       }, TAA_STRENGTH_DEFAULT));
+    v.back().value_off = [](const Item &, int) { return !taa_row_on(); };
     v.back().reset = [](const Item &) { g_settings.taa_strength = TAA_STRENGTH_DEFAULT; };  // (also without TAA)
 #endif
     v.push_back(choice(P_VIDEO_ADV, "Upscaler", "Off: full resolution. AMD FSR 1: renders smaller, then upscales.",

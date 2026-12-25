@@ -1949,4 +1949,4 @@ T("Finds an option of any page by its name or description.", "מוצא אפשר�
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "הקלידו חלק משם של אפשרות, למשל \"מצלמה\". בחירה בתוצאה פותחת את העמוד שלה.")
 T("No option matches.", "אין אפשרות מתאימה.")
 T("TAA strength", "עוצמת TAA")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "כמה מהפריימים הקודמים TAA ממזג. נמוך: חד יותר. גבוה: קצוות יציבים יותר. המהירות זהה.")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "כמה מהפריימים הקודמים TAA ממזג. נמוך: חד יותר. גבוה: קצוות יציבים יותר. 0%: ללא TAA.")

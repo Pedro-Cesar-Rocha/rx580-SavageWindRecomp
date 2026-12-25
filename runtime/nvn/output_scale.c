@@ -862,10 +862,10 @@ bool rt_jitter_on(void) {
 static uint32_t jitter_phases = 8;
 void rt_jitter_set_phases(uint32_t n) { __atomic_store_n(&jitter_phases, n ? n : 8, __ATOMIC_RELAXED); }
 
-// Video > TAA strength, 0.1 .. 1 (vulkan/taa_strength.h). Test override: SAVAGEWIND_TAA_STRENGTH_AT=<frame>:<10-100>,...
+// Video > TAA strength, 0 .. 1 (vulkan/taa_strength.h). Test override: SAVAGEWIND_TAA_STRENGTH_AT=<frame>:<0-100>,...
 // from that presented frame on (same-view A/B in one run).
 uint64_t renderer_present_count(void);
-static int taa_strength_test(void) {  // (percent; 0: none)
+static int taa_strength_test(void) {  // (percent; < 0: none)
     static _Atomic int n = -1;
     static unsigned long long at[16];
     static int v[16];
@@ -883,7 +883,7 @@ static int taa_strength_test(void) {  // (percent; 0: none)
         }
         pthread_mutex_unlock(&mu);
     }
-    int k = atomic_load(&n), r = 0;
+    int k = atomic_load(&n), r = -1;
     uint64_t frame = k ? renderer_present_count() : 0;
     for (int i = 0; i < k; i++)
         if (frame >= at[i]) r = v[i];
@@ -891,8 +891,8 @@ static int taa_strength_test(void) {  // (percent; 0: none)
 }
 float rt_taa_strength(void) {
     int test = taa_strength_test();
-    float s = test > 0 ? (float)test / 100.0f : (float)g_settings.taa_strength / 10.0f;
-    return s < 0.1f ? 0.1f : s > 1 ? 1 : s;
+    float s = (float)(test >= 0 ? test : g_settings.taa_strength) / 100.0f;
+    return s < 0 ? 0 : s > 1 ? 1 : s;
 }
 // The jitter's share of its half a pixel each way: all of it but under TAA at a low strength (the upscalers need it whole)
 float rt_jitter_scale(void) { return rt_fsr3() || rt_dlss() || rt_xess() ? 1.0f : taa_strength_jitter(rt_taa_strength()); }
@@ -918,6 +918,7 @@ int rt_antialias(void) {
     uint64_t frame = n ? renderer_present_count() : 0;
     for (int i = 0; i < n; i++)
         if (frame >= at[i]) r = mode[i];
+    if (r == AA_TAA && !(rt_taa_strength() > 0)) r = AA_OFF;  // (0%: nothing to blend, and nothing spent on it)
     return r;
 }
 

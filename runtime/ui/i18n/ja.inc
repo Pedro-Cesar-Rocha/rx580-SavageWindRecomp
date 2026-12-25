@@ -1950,4 +1950,4 @@ T("Finds an option of any page by its name or description.", "名前や説明か
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "設定名の一部を入力してください（例：「カメラ」）。結果を選ぶとそのページが開きます。")
 T("No option matches.", "一致する設定はありません。")
 T("TAA strength", "TAAの強さ")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "TAAが過去のフレームを混ぜる量です。低いほど鮮明、高いほど輪郭が安定します。速度は変わりません。")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAAが過去のフレームを混ぜる量です。低いほど鮮明、高いほど輪郭が安定します。0%：TAAなし。")

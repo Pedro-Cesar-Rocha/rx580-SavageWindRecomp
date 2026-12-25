@@ -1950,4 +1950,4 @@ T("Finds an option of any page by its name or description.", "ค้นหาต
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "พิมพ์บางส่วนของชื่อตัวเลือก เช่น \"กล้อง\" เมื่อเลือกผลลัพธ์จะเปิดหน้านั้น")
 T("No option matches.", "ไม่มีตัวเลือกที่ตรงกัน")
 T("TAA strength", "ความแรงของ TAA")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "TAA ผสมเฟรมก่อนหน้ามากเพียงใด ต่ำ: คมชัดกว่า สูง: ขอบนิ่งกว่า ความเร็วเท่าเดิม")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA ผสมเฟรมก่อนหน้ามากเพียงใด ต่ำ: คมชัดกว่า สูง: ขอบนิ่งกว่า 0%: ไม่ใช้ TAA")

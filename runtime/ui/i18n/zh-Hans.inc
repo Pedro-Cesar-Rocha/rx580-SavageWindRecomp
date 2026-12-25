@@ -1950,4 +1950,4 @@ T("Finds an option of any page by its name or description.", "按名称或说明
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "输入选项名称的一部分，例如“镜头”。选择结果会打开其所在页面。")
 T("No option matches.", "没有匹配的选项。")
 T("TAA strength", "TAA 强度")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "TAA 混合过去帧的程度。越低越清晰，越高边缘越稳定。速度不变。")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA 混合过去帧的程度。越低越清晰，越高边缘越稳定。0%：不使用 TAA。")

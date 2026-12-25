@@ -1933,4 +1933,4 @@ T("Finds an option of any page by its name or description.", "Herhangi bir sayfa
 T("Type part of an option's name, for example \"camera\". Choosing a result opens its page.", "Bir seçeneğin adının bir kısmını yazın, örneğin \"kamera\". Bir sonuç seçmek onun sayfasını açar.")
 T("No option matches.", "Eşleşen seçenek yok.")
 T("TAA strength", "TAA gücü")
-T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.", "TAA'nın önceki karelerden ne kadar kattığı. Düşük: daha keskin. Yüksek: daha sabit kenarlar. Hız aynıdır.")
+T("How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. 0%: no TAA.", "TAA'nın önceki karelerden ne kadar kattığı. Düşük: daha keskin. Yüksek: daha sabit kenarlar. %0: TAA yok.")

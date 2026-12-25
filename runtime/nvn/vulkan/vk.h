@@ -115,6 +115,7 @@ VkCommandBuffer vk_upload_cmd(void);  // upload command buffer of the pending su
 uint64_t vk_pending_seq(void);        // number the pending submission will get
 uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
+void vk_wait_seq_done(uint64_t seq);  // (the GPU alone: read backs may still be on their way to guest memory)
 void vk_wait_ready(void);  // until the main thread has made the window and device (device.c)
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);

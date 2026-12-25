@@ -3630,7 +3630,7 @@ static bool frame_begin(const float clear[4], bool hdr_game) {
     slot = (slot + 1) % FRAMES;
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
     uint64_t tw = SDL_GetTicksNS();
-    { SW_ZONE("present/slot_wait"); vk_wait_seq(slot_seq[slot]); }
+    { SW_ZONE("present/slot_wait"); vk_wait_seq_done(slot_seq[slot]); }
     g_present_split[5] += SDL_GetTicksNS() - tw;
     uint64_t ta = SDL_GetTicksNS();
     VkResult r;
@@ -4324,7 +4324,6 @@ static void present_locked(NvnTexture *t, uint64_t rid) {
         // the generated frames, as the game's are (crop, anti-aliasing, menu), then this one: spaced evenly over a frame
         for (int k = 0; k < ngen; k++) {
             vk_present_draw(cb, gens[k], (float)vx, (float)vy, (float)vw, (float)vh, pv);
-            if (menu_render_needed()) rec_drain();  // (ImGui records into cb itself, and may upload its fonts on the queue)
             menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
             // SAVAGEWIND_FG_SHOT_AT=<frame>,... (counted as SAVAGEWIND_SHOT_AT): the window at two presents in a row
             // from there, each generated frame and the game's after it -> build/frames/window_N_<0|1>_<gen|real>.png
@@ -4370,7 +4369,7 @@ static void present_locked(NvnTexture *t, uint64_t rid) {
         if (menu_close_at && (long)total_frames + 1 == menu_close_at) { extern void menu_test_close(void); menu_test_close(); }
         bool menu = menu_render_needed();
         if (menu) {
-            rec_drain();  // (ImGui records into cb itself, and may upload its fonts on the queue)
+            // (menu_render waits for the recorder itself where ImGui records into cb: not for the overlays alone)
             if (hdr_src) frame_menu_begin(cb);  // (the float picture is not the menu's target)
             { SW_ZONE("present/menu"); menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height); }
         }

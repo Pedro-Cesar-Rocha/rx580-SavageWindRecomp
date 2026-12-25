@@ -68,6 +68,12 @@ Retrained again before the 0.7.2 release (2026-12-20, `test` 007696b1, same run,
 27 files of `runtime/nvn/vulkan`, and the profile above gave 33 out-of-date warnings and 2 of no data; this one, 2 and 0.
 Same machine and method, three rounds:
 
+Retrained for this fork (2026-12-25, branch rx580-0.7.2; Kakariko, Hyrule Field, the castle, Hateno, Korok Forest with
+TAA, the plateau with SMAA; 1440p, uncapped; one boot each, still, turning, flying, menu, night, rain): the release's
+profile had no data for ~28 of exec.c's 521 functions, this one is stale for 2. With the changes trained with it, the
+render thread's work a frame went down 14-27% (Kakariko, castle; 8% in the forest at 720p), an RX 580 at 1440p sets the
+pace there and the frame rate stayed the same within the noise.
+
 | Place | 0.7.1 official | 007696b1, profile above | 007696b1, this profile |
 | --- | ---: | ---: | ---: |
 | Kakariko | 184.7 | 189.2 | 191.2 |

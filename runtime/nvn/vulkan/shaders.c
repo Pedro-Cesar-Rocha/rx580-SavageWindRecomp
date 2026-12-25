@@ -1510,7 +1510,9 @@ static const char *builtin_src(const char *name, int *stage) {
     // rounding is dithered (wy.z: one step of it), or a pixel within 1 / b.x half steps of its history would never reach
     // the new image's value. The new image is read at the pixel and its four neighbours (reading the four diagonal ones
     // too took a fifth of the pass), the depth with two gathers (the nearest of the pixel and six around it: edges move
-    // with what is in front). A pixel that did not move takes its history with one read instead of five.
+    // with what is in front). A pixel that did not move takes its history with one read instead of five; so does one that
+    // moved more than 12 pixels since the last frame (the camera turned: when a frame costs the most, and too fast to see
+    // the softer read).
     // m: mvec_reprojection's; a: y flip (-1 / 1), depth range [-1, 1] (0 / 1), the vectors' jitter (NDC); b: the new
     // image's least share on a still pixel, in fast motion, the clipping box's half size in standard deviations on a
     // still pixel, in motion (the four of Video > TAA strength); wx: the weights of the left, the middle and the right
@@ -1575,7 +1577,8 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec2 ruv = uv + mv;\n"
                "  if (pc.wx.w > 0.5 && all(greaterThanEqual(ruv, vec2(0.0))) && all(lessThanEqual(ruv, vec2(1.0)))) {\n"
                "    vec2 mp = abs(mv * size);\n"
-               "    vec3 h = max(mp.x, mp.y) < 0.02 ? textureLod(hist_t, uv, 0.0).rgb : history(ruv * size, px);\n"
+               "    float far = max(mp.x, mp.y);\n"
+               "    vec3 h = far < 0.02 || far > 12.0 ? textureLod(hist_t, far > 1.0 ? ruv : uv, 0.0).rgb : history(ruv * size, px);\n"
                "    vec3 hc = ycocg(max(h, vec3(0.0)));\n"
                "    float vel = length(mv * vec2(3840.0, 2160.0));\n"
                "    float g = mix(pc.b.z, pc.b.w, clamp(vel / 8.0, 0.0, 1.0));\n"

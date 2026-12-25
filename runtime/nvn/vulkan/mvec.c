@@ -522,7 +522,7 @@ static void frame_begin(uint64_t frame) {
     cur = (int)(frame % MVEC_SLOTS);
     q_t.cur_frame = frame;
     Slot *s = &slots[cur];
-    vk_wait_seq(s->seq);  // (MVEC_SLOTS frames ago: long done in practice)
+    vk_wait_seq_done(s->seq);  // (MVEC_SLOTS frames ago: long done in practice)
     if (!s->buf || s->grow > s->cap) slot_alloc(s, s->grow > HIST_START ? s->grow : HIST_START);
     s->used = 0;
     s->nrec = 0;

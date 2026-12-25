@@ -49,8 +49,77 @@ extern "C" void vk_imgui_fonts_changed(void) {
     ImGui_ImplVulkan_DestroyFontsTexture();
 }
 
+// ---- the overlays' draws through the recorder. ImGui's backend records into the frame's command buffer itself, so the
+// queue thread had to wait until the recorder had made everything before it (rec_drain): with the performance overlay on
+// that was at the end of every frame, ~2% of it on 4 cores, and undid the present queued behind the frame. Its draws are
+// few and simple: here they are queued as the game's are. The backend keeps its pipeline to itself; a callback in a frame
+// it draws reads it (vk_imgui_learn), and until then, and for the menu itself, the backend draws as before.
+static VkPipeline q_pipe;
+static VkPipelineLayout q_layout;
+static ImGuiContext *q_ctx;  // whose they are
+
+static void learn_cb(const ImDrawList *, const ImDrawCmd *) {
+    const auto *rs = (const ImGui_ImplVulkan_RenderState *)ImGui::GetPlatformIO().Renderer_RenderState;
+    if (rs) q_pipe = rs->Pipeline, q_layout = rs->PipelineLayout, q_ctx = ImGui::GetCurrentContext();
+}
+// (between NewFrame and Render of a frame the backend draws)
+extern "C" void vk_imgui_learn(void) {
+    if (q_ctx != ImGui::GetCurrentContext()) ImGui::GetForegroundDrawList()->AddCallback(learn_cb, nullptr);
+}
+// Whether this frame can be drawn by vk_imgui_draw_queued (its font texture is there: making it uses the queue)
+extern "C" bool vk_imgui_queue_ready(void) {
+    return rec_on() && q_ctx && q_ctx == ImGui::GetCurrentContext() && ImGui::GetIO().Fonts->TexID;
+}
+extern "C" void vk_imgui_draw_queued(void *cmd) {
+    ImDrawData *dd = ImGui::GetDrawData();
+    const VkCommandBuffer cb = (VkCommandBuffer)cmd;
+    const int fw = (int)(dd->DisplaySize.x * dd->FramebufferScale.x), fh = (int)(dd->DisplaySize.y * dd->FramebufferScale.y);
+    if (fw <= 0 || fh <= 0 || dd->TotalVtxCount <= 0) return;
+    for (int n = 0; n < dd->CmdListsCount; n++)
+        for (const ImDrawCmd &c : dd->CmdLists[n]->CmdBuffer)
+            if (c.UserCallback) {  // (none of the overlays' has one: the backend's way for it)
+                rec_drain();
+                ImGui_ImplVulkan_RenderDrawData(dd, cb);
+                return;
+            }
+    const VkViewport vp = {0, 0, (float)fw, (float)fh, 0, 1};
+    const float pc[4] = {2.0f / dd->DisplaySize.x, 2.0f / dd->DisplaySize.y, -1.0f - dd->DisplayPos.x * 2.0f / dd->DisplaySize.x,
+                         -1.0f - dd->DisplayPos.y * 2.0f / dd->DisplaySize.y};
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, q_pipe);
+    rec_CmdSetViewport(cb, 0, 1, &vp);
+    rec_CmdPushConstants(cb, q_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+    for (int n = 0; n < dd->CmdListsCount; n++) {
+        const ImDrawList *dl = dd->CmdLists[n];
+        if (!dl->VtxBuffer.Size || !dl->IdxBuffer.Size) continue;
+        const VkSpan v = vk_transient_copy(dl->VtxBuffer.Data, (uint64_t)dl->VtxBuffer.Size * sizeof(ImDrawVert), 16);
+        const VkSpan i = vk_transient_copy(dl->IdxBuffer.Data, (uint64_t)dl->IdxBuffer.Size * sizeof(ImDrawIdx), 16);
+        const VkDeviceSize off = v.off;
+        rec_CmdBindVertexBuffers(cb, 0, 1, &v.buf, &off);
+        rec_CmdBindIndexBuffer(cb, i.buf, i.off, sizeof(ImDrawIdx) == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        VkDescriptorSet bound = VK_NULL_HANDLE;
+        for (const ImDrawCmd &c : dl->CmdBuffer) {
+            float x0 = (c.ClipRect.x - dd->DisplayPos.x) * dd->FramebufferScale.x, y0 = (c.ClipRect.y - dd->DisplayPos.y) * dd->FramebufferScale.y;
+            float x1 = (c.ClipRect.z - dd->DisplayPos.x) * dd->FramebufferScale.x, y1 = (c.ClipRect.w - dd->DisplayPos.y) * dd->FramebufferScale.y;
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > (float)fw) x1 = (float)fw;
+            if (y1 > (float)fh) y1 = (float)fh;
+            if (x1 <= x0 || y1 <= y0) continue;
+            const VkRect2D sc = {{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+            rec_CmdSetScissor(cb, 0, 1, &sc);
+            const VkDescriptorSet s = (VkDescriptorSet)c.GetTexID();
+            if (s != bound) rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, q_layout, 0, 1, &s, 0, nullptr);
+            bound = s;
+            rec_CmdDrawIndexed(cb, c.ElemCount, 1, c.IdxOffset, (int32_t)c.VtxOffset, 0);
+        }
+    }
+    const VkRect2D all = {{0, 0}, {(uint32_t)fw, (uint32_t)fh}};
+    rec_CmdSetScissor(cb, 0, 1, &all);
+}
+
 extern "C" void vk_imgui_backend_shutdown(void) {
     if (!ImGui::GetIO().BackendRendererUserData) return;
+    if (q_ctx == ImGui::GetCurrentContext()) q_ctx = nullptr;
     vk_present_idle();
     rec_drain();
     vkDeviceWaitIdle(g_vk.dev);

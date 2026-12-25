@@ -683,6 +683,9 @@ static void load_fonts(void) {
 
 // Before a frame: another menu language may need other glyphs - the fonts and their texture are made again
 extern "C" void vk_imgui_fonts_changed(void);  // (runtime/nvn/vulkan/imgui_glue.cpp)
+extern "C" void vk_imgui_learn(void);
+extern "C" bool vk_imgui_queue_ready(void);
+extern "C" void vk_imgui_draw_queued(void *cmd);
 extern "C" const char *vk_hdr_icc_description(void);  // (runtime/nvn/vulkan/device.c)
 extern "C" const char *vk_hdr_output_name(void);
 static void fonts_follow_language(void) {
@@ -3843,9 +3846,9 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     }
 #ifndef SW_METAL
     // ImGui records into the frame's command buffer from this thread, which is the recorder's until it has caught up.
-    // The caller drains when menu_render_needed said so, but the pointer's hover box can appear (and the console and
-    // the gyro drag can open) between that call and this one: draining again here is cheap when nothing is queued.
-    rec_drain();
+    // The overlays alone need no wait: their draws are queued like the game's (imgui_glue.cpp vk_imgui_draw_queued).
+    bool queued = g_inited && !open && !kbd && !sizes && !con;
+    if (!queued) rec_drain();
 #endif
 #ifdef SW_METAL
     if (!g_inited) init(dev);
@@ -3888,6 +3891,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #ifdef SW_METAL
     ImGui_ImplMetal_NewFrame(rp);
 #else
+    if (queued && !vk_imgui_queue_ready()) { queued = false; rec_drain(); }
     rec_queue_lock();  // (a new font texture is uploaded on the game's queue, which presents may be using: device.c)
     ImGui_ImplVulkan_NewFrame();
     rec_queue_unlock();
@@ -3992,6 +3996,9 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     if (kbd) keyboard_draw(io, scale);
     if (sizes) size_list_draw(io, scale);
     if (con) console_draw(io, scale, g_font_mono ? g_font_mono : g_font);
+#ifndef SW_METAL
+    if (!queued) vk_imgui_learn();
+#endif
     ImGui::Render();
     g_text_busy = open && ui_text_busy();
 #ifdef SW_METAL
@@ -3999,6 +4006,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
     [enc endEncoding];
 #else
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)cmd);  // inside the window image's rendering
+    if (queued) vk_imgui_draw_queued(cmd);
+    else ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)cmd);  // inside the window image's rendering
 #endif
 }

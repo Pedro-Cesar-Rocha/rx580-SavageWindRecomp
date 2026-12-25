@@ -1237,9 +1237,10 @@ static uint64_t hc_vram;        // video memory planned for (the device's, or SA
 static uint64_t hc_size;          // bytes of the heap it mirrors (gmem_size when made)
 static uint64_t *hc_geo, *hc_ok;  // a bit per page: geometry / held by the copy as it is now
 static size_t hc_words;
+#define HC_HOT 4
 static uint64_t *hc_pages;  // (written pages, plat_written_pages)
 static size_t hc_pages_max;
-static struct { uint64_t lo, hi; } hc_span[HC_SPANS_MAX];  // heap offsets the write-watch queries cover
+static struct { uint64_t lo, hi; int hot; } hc_span[HC_SPANS_MAX];  // heap offsets the write-watch queries cover
 static int hc_nspans, hc_spans_cap = 128;  // (SAVAGEWIND_VK_HEAP_COPY_SPANS)
 static bool hc_geo_new;  // pages became geometry (or their chunk live) since the spans were made
 static bool hc_want_any, hc_dying_any;
@@ -1329,7 +1330,7 @@ static void hc_soft_begin(void) {
     for (size_t w = 0; w < hc_words; w++)
         if (hc_geo[w] && atomic_load_explicit(&hs_flushed[w], memory_order_relaxed)) {
             uint64_t f = atomic_exchange_explicit(&hs_flushed[w], 0, memory_order_acquire);
-            hc_ok[w] &= ~f;
+            __atomic_fetch_and(&hc_ok[w], ~f, __ATOMIC_RELAXED);
             for (f &= hc_geo[w]; f; f &= f - 1) {  // (memory used again: the write before this flush was no miss)
                 struct HsPage *g = &hs_page[w * 64 + (size_t)__builtin_ctzll(f)];
                 if (g->fails) *g = (struct HsPage){0};
@@ -1349,7 +1350,7 @@ static void hc_soft_begin(void) {
         }
         if (look) {  // (changed with no flush)
             hs_fail(g, h);
-            hc_ok[w] &= ~(1ull << b);
+            __atomic_fetch_and(&hc_ok[w], ~(1ull << b), __ATOMIC_RELAXED);
             hs_stat_bad++;
         }
         g->young = 0;  // (out of the copy, grown up or just failed: off the list)
@@ -1365,7 +1366,7 @@ static void hc_soft_begin(void) {
             left--;
             if (h == hs_page[p].hash || atomic_load_explicit(&hs_flushed[w], memory_order_acquire) >> b & 1) continue;
             hs_fail(&hs_page[p], h);
-            hc_ok[w] &= ~(1ull << b);
+            __atomic_fetch_and(&hc_ok[w], ~(1ull << b), __ATOMIC_RELAXED);
             hs_stat_bad++;
         }
     }
@@ -1510,8 +1511,8 @@ void hc_free(void) {
     pthread_mutex_lock(&hc_make_lock);  // (hc_maker between chunks)
     bool any = false;
     for (int c = 0; c < hc_nch; c++) any |= hc_ch[c].buf != VK_NULL_HANDLE;
+    vk_wait_seq(submit_seq);  // (also for the read backs' worker, exec.c: it marks pages in hc_ok)
     if (any) {
-        vk_wait_seq(submit_seq);
         vk_dyn_forget();  // (a new buffer may get the old handle: nothing recorded may be taken as still bound)
         setc_gen++;
         for (int c = 0; c < hc_nch; c++)
@@ -1591,7 +1592,8 @@ static bool hc_ready(void) {  // the copy, made for the heap as imported now
 static void hc_stale(uint64_t lo, uint64_t hi) {
     if (!hc_ok) return;
     if (hi > hc_size) hi = hc_size;
-    for (uint64_t p = lo / HC_PAGE; p < (hi + HC_PAGE - 1) / HC_PAGE; p++) hc_ok[p >> 6] &= ~(1ull << (p & 63));
+    for (uint64_t p = lo / HC_PAGE; p < (hi + HC_PAGE - 1) / HC_PAGE; p++)
+        __atomic_fetch_and(&hc_ok[p >> 6], ~(1ull << (p & 63)), __ATOMIC_RELAXED);  // (read backs land on threads of their own)
 }
 
 // The CPU wrote guest memory during a list (the write watch tells the next list)
@@ -1623,6 +1625,7 @@ static void hc_spans_make(void) {
             for (; w < hc_words && w - last <= gap; w++)
                 if (hc_geo[w] && hc_live(hc_word_chunk(w))) last = w;
             if (n == hc_spans_cap) { over = true; break; }
+            hc_span[n].hot = 0;
             hc_span[n].lo = (uint64_t)lo * 64 * HC_PAGE;
             hc_span[n].hi = (uint64_t)(last + 1) * 64 * HC_PAGE;
             if (hc_span[n].hi > hc_size) hc_span[n].hi = hc_size;
@@ -1750,16 +1753,22 @@ void hc_list_begin(void) {
     if (peek < 0) peek = !getenv("SAVAGEWIND_VK_HEAP_COPY_PEEK") || atoi(getenv("SAVAGEWIND_VK_HEAP_COPY_PEEK"));
     for (int i = 0; i < hc_nspans && !hc_soft; i++) {
         // (a write after the look is in the next list's query, as one after the query is)
-        if (peek && plat_any_written(HEAP_BASE + hc_span[i].lo, hc_span[i].hi - hc_span[i].lo) == 0) continue;
+        // (a span written before each of the last lists is asked for its pages at once: the look alone was 2% of the
+        // render thread, and it nearly always found something. Until one comes back empty.)
+        if (peek && hc_span[i].hot < HC_HOT) {
+            if (plat_any_written(HEAP_BASE + hc_span[i].lo, hc_span[i].hi - hc_span[i].lo) == 0) { hc_span[i].hot = 0; continue; }
+            hc_span[i].hot++;
+        }
         hc_stat_resets++;
         long n = plat_written_pages(HEAP_BASE + hc_span[i].lo, hc_span[i].hi - hc_span[i].lo, hc_pages, hc_pages_max);
         // (the flags it reset are textures' too: they read them from vk_tex_pages_written, textures.c)
         if (n < 0) { hc_stale(hc_span[i].lo, hc_span[i].hi); full++; vk_tex_range_written(HEAP_BASE + hc_span[i].lo, hc_span[i].hi - hc_span[i].lo); continue; }
+        if (!n) hc_span[i].hot = 0;
         hc_stat_written += (uint64_t)n;
         vk_tex_pages_written(hc_pages, n);
         for (long k = 0; k < n; k++) {
             uint64_t p = (hc_pages[k] - HEAP_BASE) / HC_PAGE;
-            hc_ok[p >> 6] &= ~(1ull << (p & 63));
+            __atomic_fetch_and(&hc_ok[p >> 6], ~(1ull << (p & 63)), __ATOMIC_RELAXED);
         }
     }
     uint64_t tq = SDL_GetTicksNS() - t0;
@@ -1776,7 +1785,7 @@ void hc_list_begin(void) {
         if (hc_soft && !(need = hc_soft_join(w, need, &hashes))) continue;
         if (c != rc) hc_copy_flush(&cb, rc >= 0 ? hc_ch[rc].buf : VK_NULL_HANDLE, rg, &nrg), rc = c;
         uint64_t base = hc_base(c);
-        hc_ok[w] |= need;
+        __atomic_fetch_or(&hc_ok[w], need, __ATOMIC_RELAXED);
         for (; need; need &= need - 1) {
             uint64_t off = ((uint64_t)w * 64 + (uint64_t)__builtin_ctzll(need)) * HC_PAGE;
             if (nrg && rg[nrg - 1].srcOffset + rg[nrg - 1].size == off && !(gmem_buf_hi && off == maxwell_gmem_split_at)) { rg[nrg - 1].size += HC_PAGE; continue; }

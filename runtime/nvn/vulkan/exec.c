@@ -268,7 +268,9 @@ uint64_t vk_completed_seq(void) {
     return v;
 }
 
-void vk_wait_seq(uint64_t seq) {
+// landed: the caller needs the GPU done with seq, not the pixels read back in guest memory (a submission slot used
+// again): the read backs there by now are taken, the big ones by their worker (rb_worker), and nothing is waited for.
+static void wait_seq_(uint64_t seq, bool landed) {
     if (!seq) return;
     if (seq > rec_submitted()) {  // not handed to the driver yet (record.c): the recorder first
         pthread_mutex_lock(&seq_lock);
@@ -278,7 +280,7 @@ void vk_wait_seq(uint64_t seq) {
     }
     // (NVIDIA's vkWaitSemaphores is not cheap even for a value already reached: ~6% of the submission thread went
     // there in the open world, recycling submission slots whose work had long finished)
-    if (vk_completed_seq() >= seq) { readbacks_apply(); return; }
+    if (vk_completed_seq() >= seq) { readbacks_apply_(!landed); return; }
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_vk.timeline,
                               .pValues = &seq};
     uint64_t t0 = SDL_GetTicksNS();
@@ -298,8 +300,10 @@ void vk_wait_seq(uint64_t seq) {
         vk_device_fault_report();
         FATAL("vkWaitSemaphores: %d (device lost)\n", r);
     }
-    readbacks_apply();  // (the CPU may read linear render targets after any wait)
+    readbacks_apply_(!landed);  // (the CPU may read linear render targets after any wait)
 }
+void vk_wait_seq(uint64_t seq) { wait_seq_(seq, false); }
+void vk_wait_seq_done(uint64_t seq) { wait_seq_(seq, true); }
 
 uint64_t vk_pending_seq(void) { return submit_seq + 1; }
 
@@ -308,7 +312,7 @@ static void gp_collect(bool block);
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
-        vk_wait_seq(s->seq);
+        vk_wait_seq_done(s->seq);
         if (s->ts) {  // (profiling) GPU time of that submission
             uint64_t t[2];
             if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
@@ -2544,7 +2548,7 @@ static int debug_pass_no;
 // (and 1x1 / 3x3 ones for exposure); without this it read zeros. After each pass that drew one, its level is copied
 // to a host buffer, and once that submission has completed (any wait on the GPU checks) the rows go to the texture's
 // storage with its stride.
-typedef struct { VkBuffer buf; VmaAllocation mem; const uint8_t *ptr; uint64_t seq, addr, stride, fs, serial, cap; uint32_t row, rows, fmt; uint64_t xval; } Readback;
+typedef struct { VkBuffer buf; VmaAllocation mem; const uint8_t *ptr; uint64_t seq, addr, stride, fs, serial, cap; uint32_t row, rows, fmt; uint64_t xval; int work; } Readback;
 // opt readback_keep: a readback's buffer, once its rows are applied, is kept for the next readback that fits (up to
 // RB_KEEP of them) instead of being destroyed. Each was a dedicated allocation of its own (VMA: a GEM create, a VA map,
 // an mmap, and on destroy a VA unmap, a munmap and a GEM close): BOTW reads back its sky, exposure and other small
@@ -2559,6 +2563,7 @@ static int nrb_kept;
 static uint64_t rb_tick;
 static uint64_t stat_rb_reused, stat_rb_made;
 static uint64_t g_cur_fs_hash;  // (the fragment shader of the draw in progress: defined with the draw code below)
+enum { RB_TODO, RB_COPYING, RB_COPIED };  // Readback.work: (rb_worker) with the worker, then in guest memory
 static Readback readbacks[64];
 static int nreadbacks;
 
@@ -2911,6 +2916,64 @@ static void ts_apply(void) {  // (readback_lock held) counters whose submission 
     }
 }
 
+// ---- the big read backs' copy into guest memory, on a thread of its own. BOTW's map of nearby objects (1 MB) comes back
+// every frame: its rows' copy and the hash of them were ~8% of the render thread, which sets the frame rate on a
+// 4-core CPU, and the render thread doesn't read them. So where it only takes what has landed (backend_execute, a
+// submission slot used again), a big one goes to this thread (RB_COPYING) and leaves the list at a later call
+// (RB_COPIED). The memory's hash and watch are taken here, right behind the copy: what the game writes there from then on
+// is told from the copy's own writes, however late that call comes. Whoever waits for the GPU to read the pixels (a fence
+// of the game's, a pass that draws into the target again) waits for the copy as well: they find them there as before.
+// From 4 processors on; SAVAGEWIND_VK_READBACK_THREAD=0 / 1: never / always.
+#define RB_WORK_MIN 65536
+static pthread_cond_t rb_work_cv = PTHREAD_COND_INITIALIZER, rb_done_cv = PTHREAD_COND_INITIALIZER;  // (readback_lock)
+static void rb_copy_rows(const Readback *r) {
+    if (r->stride == r->row) { memcpy((void *)(uintptr_t)r->addr, r->ptr, (uint64_t)r->row * r->rows); return; }
+    for (uint32_t y = 0; y < r->rows; y++)
+        memcpy((void *)(uintptr_t)(r->addr + y * r->stride), r->ptr + (uint64_t)y * r->row, r->row);
+}
+static void *rb_worker(void *arg) {
+    (void)arg;
+    prof_thread_name("readback");
+    pthread_mutex_lock(&readback_lock);
+    for (;;) {
+        int i = 0;
+        while (i < nreadbacks && readbacks[i].work != RB_COPYING) i++;  // (the oldest first: in the order they were drawn)
+        if (i == nreadbacks) { pthread_cond_wait(&rb_work_cv, &readback_lock); continue; }
+        Readback r = readbacks[i];  // (the list may be compacted meanwhile; an entry with the worker stays in it)
+        pthread_mutex_unlock(&readback_lock);
+        uint64_t h;
+        {
+            SW_ZONE("read back copy");
+            vmaInvalidateAllocation(g_vk.vma, r.mem, 0, VK_WHOLE_SIZE);  // (as readbacks_apply_ does)
+            rb_copy_rows(&r);
+            h = vk_hash_bytes((const void *)(uintptr_t)r.addr, r.stride * r.rows);
+        }
+        pthread_mutex_lock(&readback_lock);
+        for (i = 0; i < nreadbacks; i++)
+            if (readbacks[i].buf == r.buf && readbacks[i].work == RB_COPYING) { readbacks[i].work = RB_COPIED; break; }
+        int m = linear_mem_find(r.addr, r.stride * r.rows);
+        if (m >= 0) {
+            linear_mem[m].hash = h;
+            linear_mem[m].serial = r.serial;
+            linear_mem_watch(m);
+        }
+        pthread_cond_broadcast(&rb_done_cv);
+    }
+    return NULL;
+}
+static bool rb_worker_on(void) {  // (readback_lock held)
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SAVAGEWIND_VK_READBACK_THREAD");
+        on = e ? atoi(e) != 0 : plat_cpu_count() >= 4;
+        pthread_t th;
+        if (on && pthread_create(&th, NULL, rb_worker, NULL) != 0) on = 0;
+        else if (on) pthread_detach(th);
+        LOG("[vk] big read backs copied to guest memory by %s\n", on ? "a thread of their own" : "the render thread");
+    }
+    return on;
+}
+
 // wait: for the DMA engine's copies of the submissions done (a wait for the GPU: what the game reads after it is
 // there). Without (backend_execute: whatever is there by now), one still on its way is applied at a later call.
 static void readbacks_apply(void) { readbacks_apply_(true); }
@@ -2936,11 +2999,22 @@ static void readbacks_apply_(bool wait) {
     if (nreadbacks) {
         uint64_t done = vk_completed_seq(), xdone = xfer_tl ? xfer_done() : 0;
         int k = 0;
+        bool given = false;
+        if (wait)  // (with the worker: the pixels have to be there. The lock is let go meanwhile, so from the start again)
+            for (int i = 0; i < nreadbacks;)
+                if (readbacks[i].work == RB_COPYING) { pthread_cond_wait(&rb_done_cv, &readback_lock); i = 0; }
+                else i++;
         for (int i = 0; i < nreadbacks; i++) {
             Readback *r = &readbacks[i];
             if (r->seq > done || (r->xval && r->xval > xdone)) { readbacks[k++] = *r; continue; }
+            if (!wait && r->work != RB_COPIED) {
+                bool behind = false;  // (one of the same memory still with the worker: this one after it)
+                for (int j = 0; j < k && !behind; j++) behind = readbacks[j].work == RB_COPYING && readbacks[j].addr == r->addr;
+                if (r->work == RB_TODO && (uint64_t)r->row * r->rows >= RB_WORK_MIN && rb_worker_on()) r->work = RB_COPYING, given = true;
+                if (r->work == RB_COPYING || behind) { readbacks[k++] = *r; continue; }
+            }
             kernel_watch_write("linear render target", r->addr, r->stride * r->rows);
-            vmaInvalidateAllocation(g_vk.vma, r->mem, 0, VK_WHOLE_SIZE);  // (see below)
+            if (r->work != RB_COPIED) vmaInvalidateAllocation(g_vk.vma, r->mem, 0, VK_WHOLE_SIZE);  // (see below)
             hc_cpu_wrote(r->addr, r->stride * r->rows);
             static int dump = -1;  // (debugging) SAVAGEWIND_DUMP_LINEAR=1: the first copies of each target as raw files
             if (dump < 0) dump = getenv("SAVAGEWIND_DUMP_LINEAR") != NULL;
@@ -2977,8 +3051,7 @@ static void readbacks_apply_(bool wait) {
             // memory of earlier readbacks again, whose bytes the CPU's caches could still hold. BOTW draws four linear
             // targets and reads them back together every ~10 s; on Mali the water lost its sky reflection for a frame at
             // that same rate.)
-            for (uint32_t y = 0; y < r->rows; y++)
-                memcpy((void *)(uintptr_t)(r->addr + y * r->stride), r->ptr + (uint64_t)y * r->row, r->row);
+            if (r->work != RB_COPIED) rb_copy_rows(r);
             guest_copy_flush();
             if (OPT_ON(READBACK_KEEP)) {
                 int slot = nrb_kept < RB_KEEP ? nrb_kept++ : -1;
@@ -2996,12 +3069,14 @@ static void readbacks_apply_(bool wait) {
             int m = linear_mem_find(r->addr, r->stride * r->rows);
             if (m >= 0) {
                 if (linear_mem[m].pending > 0) linear_mem[m].pending--;
+                if (r->work == RB_COPIED) continue;  // (the worker's part)
                 linear_mem[m].hash = vk_hash_bytes((const void *)(uintptr_t)r->addr, r->stride * r->rows);
                 linear_mem[m].serial = r->serial;
                 linear_mem_watch(m);  // (the copy back just written there: its own write is not the CPU's change)
             }
         }
         nreadbacks = k;
+        if (given) pthread_cond_signal(&rb_work_cv);
     }
     pthread_mutex_unlock(&readback_lock);
 }
@@ -3072,6 +3147,7 @@ static void readback_schedule(VkCommandBuffer cb, NvnTexture *t, const NvnTextur
     r->fs = g_cur_fs_hash;
     r->serial = b->serial;
     r->xval = 0;
+    r->work = RB_TODO;
     nreadbacks++;
     bool use_xfer = false;
     {   // (GPU_OVERLAP) a target not read back within the last 16 frames (a photo; not the sky / exposure ones, read

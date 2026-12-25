@@ -322,6 +322,9 @@ static void pdh_open(void) {
 // load), and NVML is NVIDIA's only, so an AMD GPU had no load, clock, temperature or power. They come from AMD's own
 // display library (atiadlxx.dll, installed with the driver), when it's there: its PM log, the same sensors AMD's own
 // overlay reads. Without it an AMD GPU's load shows as unknown, not as 0%.
+// The PM log came with Vega 20 and Navi: a Polaris card's (RX 400 / 500) driver answers it with "not supported" (-8 on an
+// RX 580, whose overlay showed no GPU numbers at all). Those cards have the interface before it, OverdriveN: load and
+// clock (10 kHz units), temperature (thousandths of a degree), and Overdrive 6's power (256ths of a watt).
 #define ADL_SENSOR_MAX 256
 #define ADL_GFXCLK 1
 #define ADL_TEMP_EDGE 8
@@ -330,6 +333,10 @@ static void pdh_open(void) {
 #define ADL_BOARD_POWER 73  // (RDNA 4 reports this one and not ASIC power: an RX 9070 XT, 2026-11-07)
 typedef struct { int supported, value; } AdlSensor;
 typedef struct { int size; AdlSensor sensor[ADL_SENSOR_MAX]; char reserved[4096]; } AdlPmLog;
+typedef struct {  // (ADLODNPerformanceStatus)
+    int core_clock, memory_clock, dcef_clock, gfx_clock, uvd_clock, vce_clock, activity_pct, rest[11];
+    int reserved[16];
+} AdlOdnStatus;
 typedef struct {  // (ADL's AdapterInfo)
     int size, index;
     char udid[256];
@@ -344,6 +351,9 @@ static struct {
     void *ctx;
     int adapter;
     int (*pmlog)(void *, int, AdlPmLog *);
+    int (*odn_status)(void *, int, AdlOdnStatus *);
+    int (*odn_temp)(void *, int, int, int *);
+    int (*od6_power)(void *, int, int, int *);
 } adl;
 static void *__stdcall adl_alloc(int n) { return malloc((size_t)n); }
 
@@ -355,8 +365,11 @@ static void adl_open(void) {
     int (*count)(void *, int *) = lib_sym(lib, "ADL2_Adapter_NumberOfAdapters_Get");
     int (*info)(void *, AdlAdapter *, int) = lib_sym(lib, "ADL2_Adapter_AdapterInfo_Get");
     adl.pmlog = lib_sym(lib, "ADL2_New_QueryPMLogData_Get");
+    adl.odn_status = lib_sym(lib, "ADL2_OverdriveN_PerformanceStatus_Get");
+    adl.odn_temp = lib_sym(lib, "ADL2_OverdriveN_Temperature_Get");
+    adl.od6_power = lib_sym(lib, "ADL2_Overdrive6_CurrentPower_Get");
     int n = 0;
-    if (!create || !count || !info || !adl.pmlog || create(adl_alloc, 1, &adl.ctx) != 0 || count(adl.ctx, &n) != 0 ||
+    if (!create || !count || !info || (!adl.pmlog && !adl.odn_status) || create(adl_alloc, 1, &adl.ctx) != 0 || count(adl.ctx, &n) != 0 ||
         n <= 0 || n > 256) {
         LOG("[perf] AMD display library: can't be used\n");
         return;
@@ -374,6 +387,21 @@ static void adl_open(void) {
     if (!adl.ok) LOG("[perf] AMD display library: no adapter named \"%s\"\n", g_gpu_hint);
 }
 
+static void adl_sample_odn(PerfStats *s) {  // (a card without the PM log)
+    static AdlOdnStatus st;
+    memset(&st, 0, sizeof st);
+    int t = 0, w = 0;
+    if (!adl.odn_status || adl.odn_status(adl.ctx, adl.adapter, &st) != 0) return;
+    if (st.activity_pct >= 0 && st.activity_pct <= 100) s->gpu_pct = (float)st.activity_pct;
+    if (st.core_clock > 0) s->gpu_clock_mhz = (float)st.core_clock / 100.0f;
+    if (adl.odn_temp && adl.odn_temp(adl.ctx, adl.adapter, 1, &t) == 0 && t > 0) s->gpu_temp_c = (float)t / 1000.0f;  // (1: the edge)
+    if (adl.od6_power && adl.od6_power(adl.ctx, adl.adapter, 0, &w) == 0 && w > 0) s->gpu_power_w = (float)w / 256.0f;  // (0: total)
+    static int shown;
+    if (shown++ < 12 && shown % 4 == 0)
+        LOG("[perf] AMD sensors (OverdriveN): load %.0f, clock %.0f, temperature %.0f, power %.0f W\n", s->gpu_pct,
+            s->gpu_clock_mhz, s->gpu_temp_c, s->gpu_power_w);
+}
+
 static void adl_sample(PerfStats *s) {
     if (!strstr(g_gpu_hint, "AMD") && !strstr(g_gpu_hint, "Radeon")) return;
     s->gpu_pct = -1;  // (see above: PDH's reading is not the GPU's load here)
@@ -381,7 +409,13 @@ static void adl_sample(PerfStats *s) {
     if (!adl.ok) return;
     static AdlPmLog log;
     memset(&log, 0, sizeof log);
-    if (adl.pmlog(adl.ctx, adl.adapter, &log) != 0) return;
+    static bool no_pmlog;  // (it failed the first time: the older interface from then on)
+    static bool had_pmlog;
+    if (no_pmlog || !adl.pmlog || adl.pmlog(adl.ctx, adl.adapter, &log) != 0) {
+        if (!had_pmlog) no_pmlog = true, adl_sample_odn(s);
+        return;
+    }
+    had_pmlog = true;
     const AdlSensor *v = log.sensor;
     if (v[ADL_ACTIVITY_GFX].supported) s->gpu_pct = (float)v[ADL_ACTIVITY_GFX].value;
     if (v[ADL_GFXCLK].supported) s->gpu_clock_mhz = (float)v[ADL_GFXCLK].value;

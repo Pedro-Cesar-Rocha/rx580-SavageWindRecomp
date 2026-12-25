@@ -52,6 +52,9 @@ bool mvec_for_framegen(void);  // frame generation takes them: SAVAGEWIND_FG_OBJ
 // for the work if need be, to the thread that records the command (record.c rec_CmdPushConstantsMvec).
 MvecDrawIn *mvec_draw_begin(uint64_t frame);
 uint32_t mvec_draw_commit(void);
+// (between the two) whether a draw like the one being described (its shaders, vertex and index buffers) moved in the last
+// half a second or so, as far as the matching has come
+bool mvec_moved_lately(void);
 void mvec_resolve(uint32_t seq, uint32_t pc[MVEC_PUSH / 4]);
 // Every draw handed on so far is done (the translating thread): before guest memory the draws may read changes
 // (mvec_guest_write: only when a draw not done yet reads [lo, hi)), at the end of a command list.

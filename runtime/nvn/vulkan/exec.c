@@ -36,6 +36,7 @@
 #include "fsr3.h"
 #include "fsr_api.h"
 #include "mvec.h"
+#include "taa_strength.h"
 #include "readback_wait.h"
 #include "raytrace.h"
 #include "xess.h"
@@ -2447,6 +2448,31 @@ static bool hud_shop_pane(float x, float y) {
     return false;
 }
 
+// Video > Anti-aliasing TAA's version: 2 taa_fast.frag (the default), SAVAGEWIND_TAA=lite / full: 1 / 0, the compute
+// passes (mvec_taa)
+static int taa_kind(void) {
+    static int k = -1;
+    if (k < 0) {
+        const char *e = getenv("SAVAGEWIND_TAA");
+        k = e && !strcmp(e, "full") ? 0 : e && !strcmp(e, "lite") ? 1 : 2;
+    }
+    return k;
+}
+// Whether that TAA is the only one to take the motion target. Then a draw that has not moved lately (mvec_moved_lately:
+// 87% of the draws of a forest scene) keeps its own program and leaves the motion target alone, where every scene draw
+// wrote it, most of them a zero over what a draw behind had left: on an RX 580 that seventh target added
+// 0.7 ms to the G-buffer pass's 2.2 at 2560x1440 (now 0.3). A vector comes with its pixel's depth instead (ShaderKey mvec_rt 0x20), and the
+// filter takes it only where that is still the scene's: elsewhere something was drawn over it, which gets the camera's.
+// An object that starts to move has the camera's vector for that one frame. SAVAGEWIND_MVEC_LEAN=0: every draw writes.
+static bool mvec_sole_taa(void) {
+    return rt_antialias() == AA_TAA && !rt_temporal_upscaler() && taa_kind() == 2 && mvec_view_enabled() == 0 &&
+           !mvec_camera_only() && !mvec_for_framegen();
+}
+static bool mvec_lean(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("SAVAGEWIND_MVEC_LEAN") || atoi(getenv("SAVAGEWIND_MVEC_LEAN")) != 0;
+    return on && mvec_sole_taa();
+}
 // ================================================================== render passes
 // (mvec.c) the motion target's slot in the current pass (-1: none), the frame it was last cleared in
 static uint64_t mvec_cleared = ~0ull;
@@ -3532,7 +3558,10 @@ static bool el_on(void) {  // (pass barriers left out: el_w above)
         toff = f != NULL;
         if (f) fclose(f);
     }
-    return on && !toff && !mvec_enabled();  // (the motion target joins passes after the barrier: not followed)
+    // SAVAGEWIND_MVEC_ELIDE=0: off while the scene's passes have the motion target, as before they followed it
+    static int mv = -1;
+    if (mv < 0) mv = !getenv("SAVAGEWIND_MVEC_ELIDE") || atoi(getenv("SAVAGEWIND_MVEC_ELIDE")) != 0;
+    return on && !toff && (mv || !mvec_enabled());
 }
 static SubRange el_range(VkImage img, const NvnTextureView *v) {  // an attachment's: one level, its layers
     SubRange r = {img, 0, 1, 0, 0xFFFF, el_pass};
@@ -3552,6 +3581,12 @@ static int el_targets(SubRange *o) {  // the subresources st.rt draws into (no i
     TexBackend *d = st.rt.depth ? st.rt.depth->backend : NULL;
     if (d && (d->block || d->block_pending)) return -1;
     if (d && d->image) o[n++] = el_range(d->image, st.rt.has_dview ? &st.rt.dview : NULL);
+    // (mvec.c) the motion target begin_pass may add to a pass with a scene depth: counted for each of them, whether it
+    // gets it or not (mvec_pass_target tells only once the pass's size is known). It is remade at another size only
+    // behind the barrier of its first layout.
+    if (d && mvec_enabled() && mvec_target_img && mvec_target_img->image && vk_texture_scale_group(st.rt.depth) == RS_SCENE &&
+        d->width >= mvec_target_img->width && d->height >= mvec_target_img->height)
+        o[n++] = el_range(mvec_target_img->image, NULL);
     return n;
 }
 
@@ -4111,6 +4146,7 @@ static void begin_pass(void) {
         TexBackend *mt = mvec_pass_target(st.rt.depth, minw, minh);
         if (mt) {
             pass_barrier_note(mt);  // (the motion target is drawn into too)
+            if (el_on()) el_add(el_w, &el_nw, EL_W, el_range(mt->image, NULL));  // (made just now: el_targets had none)
             uint64_t frame = renderer_present_count();
             ca[ps.ncolor] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                                           .imageView = post_view(mt), .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -4645,7 +4681,7 @@ typedef struct Prog {
     // Its motion vector variants once they are built (draw_, mvec.c), by the pass's motion target slot: [0] the motion
     // program, [1] the reactive mask's. (Looked up through get_program for every scene draw, their keys made anew
     // each time, they cost the translating thread ~0.2 ms a frame.)
-    void *mv[2][8];
+    void *mv[3][8];
     struct Prog *cap;  // its ray tracing capture variant once built (draw_, raytrace.c)
     // The fragment material cache (stage_set_reuse, SAVAGEWIND_VK_STAGE_REUSE): whether set 1 can be kept, and the
     // uniform buffers it compares. (Last: in the middle they moved the fields every draw reads, ~2% of the render
@@ -10696,13 +10732,16 @@ static void draw_(CmdRec *r, bool indexed) {
             if (et && et->backend && ((TexBackend *)et->backend)->gpu_owned) md.h.flags = MVEC_DRAWN_TEXTURE;
         }
 #undef md
+        bool lean = mvec_lean(), moves = !lean || mvec_moved_lately();
         mvec_seq = mvec_draw_commit();
         // Its motion program: the vertex shader also run on the previous frame's inputs when the draw moved, which
         // mvec.c's thread tells the recorder (the push constants' mflag, rec_CmdPushConstantsMvec); a draw that stood
         // still or got no match writes zero, the camera's motion (mvec_fill), over what a draw behind it wrote.
         // Until that program is built, or when it can't be (its varyings 30 / 31 taken): the still variant, zero.
-        if (!fullscreen) {
-            Prog *mp = pr->mv[0][ps.mvec];
+        // (mvec_lean: only what moved lately, and nothing in place of a program not built yet)
+        if (!fullscreen && moves) {
+            const int mvi = lean ? 2 : 0;
+            Prog *mp = pr->mv[mvi][ps.mvec];
             if (mp) {
                 pr = mp;
                 mvec_draw = true;
@@ -10714,13 +10753,13 @@ static void draw_(CmdRec *r, bool indexed) {
                 for (int i = 0; i < st.nattrib; i++) mvk.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
                 for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) mfk.rt_kind[i] = (uint8_t)rt_kind(rt_format(i));  // (the bound view's, as fkey's)
                 mvk.mvec = 1;
-                mfk.mvec_rt = (uint8_t)(ps.mvec + 1);
+                mfk.mvec_rt = (uint8_t)((lean ? 0x20 : 0) | (ps.mvec + 1));
                 mp = get_program(st.program, &mvk, &mfk);
                 if (mp && atomic_load(&mp->state) == 1) {  // (else built later)
-                    pr->mv[0][ps.mvec] = mp;
+                    pr->mv[mvi][ps.mvec] = mp;
                     pr = mp;
                     mvec_draw = true;
-                } else {
+                } else if (!lean) {
                     mvk.mvec = 0;
                     mfk.mvec_rt = (uint8_t)(0x40 | (ps.mvec + 1));
                     mp = get_program(st.program, &mvk, &mfk);
@@ -11775,7 +11814,7 @@ static VkImageView raw_view(TexBackend *b) {
 // ---- post passes (Video tab "Anti-aliasing" / "Upscaler"): SMAA 1x at the game image's size, then AMD FSR 1 (EASU
 // upscale to the image's size in the window, RCAS sharpen) when it is smaller than its place in the window, as
 // metal.m does with MetalFX. Each pass: a fullscreen triangle into an RGBA8 image (gamma-encoded, like the input);
-// up to three inputs (bindings 0-2), sampled linear / clamp.
+// up to four inputs (bindings 0-3), sampled linear / clamp.
 static VkPipelineLayout post_layout;
 static VkDescriptorSetLayout post_set_layout;
 
@@ -11783,14 +11822,19 @@ static VkDescriptorSetLayout post_set_layout;
 // 2 the pass runs only where stencil is 1. sfmt: the stencil attachment's format (smode 1, 2).
 static VkPipeline post_pipeline_st(const char *fs, VkFormat fmt, int smode, VkFormat sfmt);
 static VkPipeline post_pipeline(const char *fs, VkFormat fmt) { return post_pipeline_st(fs, fmt, 0, VK_FORMAT_UNDEFINED); }
+// (a post pass into two images, taa_fast.frag's: the next pass's second target, colour attachment 1; no view: none)
+static struct { VkImageView v; VkFormat f; } post_dst1;
 static VkPipeline post_pipeline_st(const char *fs, VkFormat fmt, int smode, VkFormat sfmt) {
-    static struct { const char *fs; VkFormat f; int sm; VkPipeline p; } cache[32];
-    for (int i = 0; i < 32; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt && cache[i].sm == smode) return cache[i].p;
+    static struct { const char *fs; VkFormat f, f1; int sm; VkPipeline p; } cache[32];
+    const VkFormat f1 = post_dst1.v ? post_dst1.f : VK_FORMAT_UNDEFINED, fmts[2] = {fmt, f1};
+    const uint32_t nc = post_dst1.v ? 2 : 1;
+    for (int i = 0; i < 32; i++)
+        if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt && cache[i].f1 == f1 && cache[i].sm == smode) return cache[i].p;
     if (!post_layout) {
-        VkDescriptorSetLayoutBinding b[3];
-        for (uint32_t i = 0; i < 3; i++)
+        VkDescriptorSetLayoutBinding b[4];
+        for (uint32_t i = 0; i < 4; i++)
             b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &post_set_layout));
         VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};  // (32 bytes, or up to 128: post_pass_pc; fg_mv.frag 112)
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -11810,13 +11854,13 @@ static VkPipeline post_pipeline_st(const char *fs, VkFormat fmt, int smode, VkFo
                                                  .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xF};
-    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
-                                              .pAttachments = &cba};
+    VkPipelineColorBlendAttachmentState cba[2] = {{.colorWriteMask = 0xF}, {.colorWriteMask = 0xF}};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = nc,
+                                              .pAttachments = cba};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
-    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1,
-                                        .pColorAttachmentFormats = &fmt,
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = nc,
+                                        .pColorAttachmentFormats = fmts,
                                         .stencilAttachmentFormat = smode ? sfmt : VK_FORMAT_UNDEFINED};
     VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     if (smode) {
@@ -11833,7 +11877,7 @@ static VkPipeline post_pipeline_st(const char *fs, VkFormat fmt, int smode, VkFo
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = post_layout};
     VkPipeline p;
     VK_CHECK(vk_create_graphics_pipelines(g_vk.pcache, 1, &pi, &p));
-    for (int i = 0; i < 32; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].sm = smode; cache[i].p = p; break; }
+    for (int i = 0; i < 32; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].f1 = f1; cache[i].sm = smode; cache[i].p = p; break; }
     return p;
 }
 
@@ -12120,6 +12164,8 @@ static VkImageView smaa_lut(int i) {
 // (layout tracking) The layout the next post pass's first source is sampled in: one of the game's tracked images, in
 // its resting layout (dl_sample); GENERAL after each pass
 static VkImageLayout post_src_l0 = VK_IMAGE_LAYOUT_GENERAL;
+// The same for all four sources and the two targets of the next pass (taa_fast.frag's); .on: used, for that pass
+static struct { bool on; VkImageLayout src[4], dst[2]; } post_l;
 // (into view `dv`, w x h in format f: post_pass_pc's, for a view other than the image's first layer and level)
 static void post_pass_view_st(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, VkImageView dv, VkFormat f,
                               uint32_t w, uint32_t h, const float *pc, uint32_t pc_bytes, bool clear, int smode, TexBackend *sten) {
@@ -12127,13 +12173,25 @@ static void post_pass_view_st(VkCommandBuffer cb, const char *fs, const VkImageV
     VkImageLayout l0 = post_src_l0;
     post_src_l0 = VK_IMAGE_LAYOUT_GENERAL;
     VkPipeline pipe = post_pipeline_st(fs, f, smode, smode ? sten->format : VK_FORMAT_UNDEFINED);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
+    const VkImageView dv1 = post_dst1.v;
+    post_dst1.v = VK_NULL_HANDLE;
+    __typeof__(post_l) pl = post_l;
+    post_l.on = false;
+    if (!pl.on) {
+        pl.src[0] = l0;
+        pl.src[1] = pl.src[2] = pl.src[3] = pl.dst[0] = pl.dst[1] = VK_IMAGE_LAYOUT_GENERAL;
+    }
     vk_full_barrier(cb);
     gp_mark(cb, "post %s %ux%u", fs, w, h);
     ck_mark(cb, fs, w, h, 0, 0, 0, 0);
-    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv,
+    VkRenderingAttachmentInfo ca[2];
+    ca[0] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv,
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    ca[1] = ca[0];
+    ca[1].imageView = dv1;
+    for (int i = 0; i < 2; i++) ca[i].imageLayout = pl.dst[i];
     VkRenderingAttachmentInfo sa = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     if (smode) {
         static const VkComponentMapping id = {0};
@@ -12143,14 +12201,14 @@ static void post_pass_view_st(VkCommandBuffer cb, const char *fs, const VkImageV
         sa.storeOp = smode == 1 ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}},
-                          .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
+                          .layerCount = 1, .colorAttachmentCount = dv1 ? 2 : 1, .pColorAttachments = ca,
                           .pStencilAttachment = smode ? &sa : NULL};
     rec_CmdBeginRendering(cb, &ri);
     VkDescriptorSet ds = vk_alloc_set(post_set_layout);
-    VkDescriptorImageInfo ii[3];
-    VkWriteDescriptorSet wr[3];
+    VkDescriptorImageInfo ii[4];
+    VkWriteDescriptorSet wr[4];
     for (int i = 0; i < n; i++) {
-        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], i ? VK_IMAGE_LAYOUT_GENERAL : l0};
+        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], pl.src[i]};
         wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
                                        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                        .pImageInfo = &ii[i]};
@@ -13535,6 +13593,7 @@ static TexBackend *dlss_scene(VkCommandBuffer cb, TexBackend *color, uint32_t ow
 // then drawn over the scene (mvec_view.frag) into an image the composite samples instead of it (scene_up). With
 // Video > Anti-aliasing TAA, mvec_taa's output for the scene t in *taa_t / *taa (scene_post goes on from it).
 static TexBackend *mvec_taa(VkCommandBuffer cb, TexBackend *b, uint64_t frame);
+static TexBackend *mvec_taa_fast(VkCommandBuffer cb, TexBackend *b, uint64_t frame, const float m[16], const float mjit[2]);
 static TexBackend *taa_img;  // (this frame's TAA output, of the scene taa_tex)
 static NvnTexture *taa_tex;
 static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend **taa) {
@@ -13560,6 +13619,16 @@ static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend 
             mvec_filled = frame;
             vk_end_pass();
             VkCommandBuffer cb = vk_cmd();
+            bool taa_on = rt_antialias() == AA_TAA && !rt_fsr3() && !rt_xess() && !dlss_wanted();  // (FSR 3, XeSS, DLSS: their own)
+            // (the TAA that makes the camera's vectors itself, and nobody else to take them: no mvec_fill pass)
+            bool fast = taa_on && mvec_sole_taa();
+            if (fast) {
+                mvec_vectors_img = NULL;
+                taa_img = mvec_taa_fast(cb, b, frame, m, jit);
+                taa_tex = t;
+                if (taa_img) *taa = taa_img, *taa_t = t;
+                return false;
+            }
             dl_general(cb, db);  // (depth layout tracking: sampled in GENERAL below)
             static const VkComponentMapping id = {0};
             VkImageView dv = vk_image_view(db, VK_IMAGE_VIEW_TYPE_2D, db->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -13573,8 +13642,7 @@ static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend 
             VkImageView in[3] = {post_view(mvec_target_img), dv};
             post_pass_pc(cb, "mvec_fill.frag", in, 2, mvec_vectors_img, pc, sizeof pc, false);
             vk_full_barrier(cb);
-            taa_img = rt_antialias() == AA_TAA && !rt_fsr3() && !rt_xess() && !dlss_wanted() ? mvec_taa(cb, b, frame)
-                                                                                             : NULL;  // (FSR 3, XeSS, DLSS: their own)
+            taa_img = taa_on ? mvec_taa(cb, b, frame) : NULL;
             taa_tex = t;
         }
         if (mvec_filled == frame && taa_img && taa_tex == t) *taa = taa_img, *taa_t = t;  // (a second composite: the same)
@@ -13598,6 +13666,79 @@ static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend 
     return false;
 }
 
+static void taa_hist_layout(VkCommandBuffer cb, TexBackend *b, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, .oldLayout = from,
+                                .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = b->image,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+    rec_CmdPipelineBarrier2(cb, &di);
+}
+
+// The default TAA (shaders.c taa_fast.frag: one fragment pass; the light one's filter, with Video > TAA strength): from the
+// scene b, its depth and the motion target as the draws left it, with the camera's reprojection m and the vectors'
+// jitter mjit (mvec_reprojection). Its images: 11 / 12 the history (RGBA16F, frames accumulated / 32 in .a; in turn), 31
+// the output in the scene's own format. On an RX 580 at 2560x1440 it takes 0.86 ms; the compute pass and mvec_fill
+// before it took 1.6.
+static TexBackend *mvec_taa_fast(VkCommandBuffer cb, TexBackend *b, uint64_t frame, const float m[16], const float mjit[2]) {
+    TexBackend *db = mvec_depth ? vk_tex(mvec_depth, false) : NULL, *mt = mvec_target_img;
+    uint32_t w = b->width, h = b->height;
+    if (!mt || !mt->image || mt->width != w || mt->height != h || !db || !db->image || db->width != w || db->height != h) return NULL;
+    float jit[2], nr, fr, fov;
+    if (!mvec_camera_now(jit, &nr, &fr, &fov)) return NULL;
+    // (layout tracking: the depth and the scene sampled as they rest, compressed. In GENERAL the depth was decompressed
+    // each frame)
+    post_l.src[0] = dl_sample(cb, b), post_l.src[2] = dl_sample(cb, db);
+    static uint64_t last = ~0ull;
+    static uint32_t lw, lh;
+    static int n;
+    bool valid = last != ~0ull && last + 1 == frame && w == lw && h == lh;
+    TexBackend *hist[2] = {post_image(11, w, h, VK_FORMAT_R16G16B16A16_SFLOAT), post_image(12, w, h, VK_FORMAT_R16G16B16A16_SFLOAT)};
+    TexBackend *out = post_image(31, w, h, b->format);
+    int c = n, p = n ^ 1;
+    n ^= 1;
+    float flip = nvn_window_origin() == 0 ? -1.0f : 1.0f;
+    float pc[32];
+    memcpy(pc, m, 64);
+    pc[16] = flip;
+    pc[17] = nvn_depth_mode() == 0 ? 1.0f : 0.0f;
+    pc[18] = mjit[0], pc[19] = mjit[1];
+    taa_strength_params(rt_taa_strength(), &pc[20]);
+    const float J[2] = {jit[0] * (float)w * 0.5f, -jit[1] * flip * (float)h * 0.5f};  // (pixels, y down)
+    for (int a = 0; a < 2; a++) {  // (each axis's weights sum to 1: the shader divides by nothing)
+        float *v = &pc[24 + a * 4], sum = 0;
+        for (int i = 0; i < 3; i++) {
+            float x = (float)(i - 1) - J[a], x2 = x * x < 4.0f ? x * x : 4.0f, e = 0.4f * x2 - 1.0f, f = 0.25f * x2 - 1.0f;
+            sum += v[i] = (25.0f / 16.0f * e * e - 9.0f / 16.0f) * (f * f);
+        }
+        for (int i = 0; i < 3; i++) v[i] /= sum;  // (0.9 to 1.1 for a jitter within half a pixel)
+    }
+    pc[27] = valid ? 1.0f : 0.0f;
+    pc[31] = mvec_lean() ? 1.0f : 0.0f;  // (the vectors' .a: 1 - depth, or 1)
+    static const VkComponentMapping id = {0};
+    VkImageView in[] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT), post_view(mt),
+                        vk_image_view(db, VK_IMAGE_VIEW_TYPE_2D, db->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT),
+                        post_view(hist[p])};
+    // the history in the layouts that keep it compressed, its own here alone: nobody else takes these images
+    const VkImageLayout att = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ro = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    taa_hist_layout(cb, hist[c], VK_IMAGE_LAYOUT_UNDEFINED, att);
+    if (!valid) taa_hist_layout(cb, hist[p], VK_IMAGE_LAYOUT_UNDEFINED, ro);
+    post_l.on = true;
+    post_l.src[1] = VK_IMAGE_LAYOUT_GENERAL, post_l.src[3] = ro;
+    post_l.dst[0] = att, post_l.dst[1] = VK_IMAGE_LAYOUT_GENERAL;
+    post_dst1.v = post_view(out), post_dst1.f = out->format;
+    post_pass_pc(cb, "taa_fast.frag", in, 4, hist[c], pc, sizeof pc, false);
+    taa_hist_layout(cb, hist[c], att, ro);
+    vk_full_barrier(cb);
+    gp_mark(cb, "post taa end");
+    last = frame;
+    lw = w, lh = h;
+    return out;
+}
+
+// The compute versions of it (SAVAGEWIND_TAA=lite / full).
 // Temporal anti-aliasing (Video > Anti-aliasing TAA): the scene b (jittered: output_scale.c rt_persp_offset, Halton
 // (2, 3) over 8 frames) accumulated over frames along this frame's motion vectors (just filled), with the scene depth:
 // AMD FSR 3.1's upscaler's reconstruction at the scene's own size, as our compute passes (shaders.c taa_*.comp, which
@@ -13635,11 +13776,9 @@ static TexBackend *mvec_taa(VkCommandBuffer cb, TexBackend *b, uint64_t frame) {
     n ^= 1;
     const VkImageUsageFlags S = VK_IMAGE_USAGE_STORAGE_BIT;
     const VkFormat F16 = VK_FORMAT_R16G16B16A16_SFLOAT, R8 = VK_FORMAT_R8_UNORM;
-    // The light TAA, one pass (shaders.c taa_lite), unless SAVAGEWIND_TAA=full: the seven passes below, FSR 3.1's
+    // The light TAA, one pass (shaders.c taa_lite), for SAVAGEWIND_TAA=lite; =full: the seven passes below, FSR 3.1's
     // whole reconstruction, cost the GPU ~2.5 ms at 1440p and ~6 ms at 4K on an RTX 3060 (TAA took 20-30 fps off)
-    static int full = -1;
-    if (full < 0) full = getenv("SAVAGEWIND_TAA") && !strcmp(getenv("SAVAGEWIND_TAA"), "full");
-    if (!full) {
+    if (taa_kind()) {
         TexBackend *hist[2] = {post_image_ex(11, w, h, F16, S), post_image_ex(12, w, h, F16, S)};
         TexBackend *out = post_image_ex(31, w, h, F16, S);
         static const VkComponentMapping id = {0};

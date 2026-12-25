@@ -29,6 +29,7 @@
 // reactive mask 0x82 (blended draws of other archives - post effects, lights, shadows - are full-screen or not in
 // those passes). Logged motion keys are taken as they are. Their libraries are built like the others' (a motion
 // vertex shader's pipeline layout has the push constants: stage_layouts, from the translation's ShaderInfo.mvec).
+// With TAA (exec.c mvec_lean) the G-buffer's are 0x27 alone, in place of 7 and 0x47.
 // SAVAGEWIND_PRECOMPILE_NO_MVEC=1: none of them.
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_timer.h>
@@ -47,6 +48,8 @@
 
 #include <zlib.h>
 
+#include "../../settings.h"
+#include "../output_scale.h"
 #include "../../platform.h"
 #include "../../kernel.h"
 #include "../../paths.h"
@@ -570,6 +573,7 @@ static int add_mvec_jobs(Jobs *J, const SaSet *set) {
         const SaProgram *g = &set->programs[i];
         if (g->cs < 0 && g->vs >= 0 && g->fs >= 0 && gbuffer_fs(set->shaders[g->fs].code)) gb_vs[g->vs] = true;
     }
+    const bool lean = rt_antialias() == AA_TAA && !rt_temporal_upscaler();  // (exec.c mvec_lean)
     int n0 = J->n;
     for (int i = 0; i < n0; i++) {
         Job j = J->jobs[i];  // (a copy: add_job may move J->jobs)
@@ -578,7 +582,10 @@ static int add_mvec_jobs(Jobs *J, const SaSet *set) {
             j.key.mvec = 1;
             add_job(J, j.shader, &j.key, true);
         } else if (s->stage == STAGE_FRAGMENT && !j.key.mvec_rt) {
-            if (gbuffer_fs(s->code)) {
+            if (gbuffer_fs(s->code) && lean) {
+                j.key.mvec_rt = 0x20 | (MVEC_GBUFFER_SLOT + 1);
+                add_job(J, j.shader, &j.key, true);
+            } else if (gbuffer_fs(s->code)) {
                 j.key.mvec_rt = MVEC_GBUFFER_SLOT + 1;
                 add_job(J, j.shader, &j.key, true);
                 j.key.mvec_rt = 0x40 | (MVEC_GBUFFER_SLOT + 1);

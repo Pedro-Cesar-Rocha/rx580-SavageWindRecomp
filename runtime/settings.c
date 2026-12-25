@@ -56,6 +56,7 @@ Settings g_settings = {
     .upscale_quality = UPQ_QUALITY,
     .game_fxaa = true,
     .anisotropy = 1,  // (2x: the Original graphics preset)
+    .taa_strength = TAA_STRENGTH_DEFAULT,
     .render_scale = RSCALE_100,
     .mouse_camera = true,
     .pc_cursor = true,
@@ -507,6 +508,10 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "antialias"))  // ("fxaa": SMAA now; "taa": Vulkan only)
             g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "taa") ? AA_TAA_OR_SMAA : AA_SMAA;
+        else if (!strcmp(key, "taa_strength")) {  // (percent, in steps of 10)
+            int p = atoi(val);
+            g_settings.taa_strength = p < 10 ? 1 : p > 100 ? 10 : (p + 5) / 10;
+        }
         else if (!strcmp(key, "render_scale")) {  // (percent: 50, 75, 100, 125, 133, 150, 200)
             int p = atoi(val);
             g_settings.render_scale = p >= 200 ? RSCALE_200 : p >= 150 ? RSCALE_150 : p >= 133 ? RSCALE_133 : p >= 125 ? RSCALE_125
@@ -1098,6 +1103,7 @@ bool settings_save_to(const char *path) {
         fprintf(f, "render_scale = %d\n", rs[r >= 0 && r < RSCALE_COUNT ? r : RSCALE_100]);
     }
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_TAA ? "taa" : g_settings.antialias == AA_SMAA ? "smaa" : "off");
+    fprintf(f, "taa_strength = %d\n", g_settings.taa_strength * 10);
     fprintf(f, "game_fxaa = %d\n", g_settings.game_fxaa ? 1 : 0);
     fprintf(f, "wet_fix = %d\n", g_settings.wet_fix ? 1 : 0);
     fprintf(f, "rt = %d\nrt_shadows = %d\nrt_reflections = %d\nrt_offscreen = %d\nrt_samples = %d\nrt_distance = %d\n", g_settings.rt ? 1 : 0,

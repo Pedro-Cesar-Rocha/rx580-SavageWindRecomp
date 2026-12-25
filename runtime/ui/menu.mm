@@ -1332,6 +1332,13 @@ static void tab_display(void) {
         } else {
             int row = settings_aa_row();
             if (opt_choice("Anti-aliasing", &row, aa, AA_ROW_COUNT, AA_ROW_FXAA, d.c_str())) settings_aa_row_set(row);
+            if (rt_antialias() == AA_TAA) {
+                static const char *const strength[] = {"10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"};
+                int st = g_settings.taa_strength - 1;
+                if (opt_choice("TAA strength", &st, strength, 10, TAA_STRENGTH_DEFAULT - 1,
+                               "How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same."))
+                    g_settings.taa_strength = st + 1;
+            }
         }
     }
     // the wet lighting passes' sun glare (maxwell/translate.c maxwell_wet_lighting)

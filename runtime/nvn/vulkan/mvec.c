@@ -700,6 +700,24 @@ MvecDrawIn *mvec_draw_begin(uint64_t frame) {
     return &tq.in;
 }
 
+// A draw's identity but its constants and instances
+static uint64_t draw_key(const MvecHead *h) {
+    uint64_t key = mix(mix(h->pkey, h->iaddr), ((uint64_t)h->count << 32) | h->first);
+    return mix(mix(key, (uint32_t)h->base_vertex), h->skey);
+}
+
+// The frame (its low 32 bits) a draw with such a key last moved in, by a hash of the key: written by W, read by T. Two
+// keys in one place only make one of them count as moving when it is not.
+#define MOVED 16384
+#define MOVED_FRAMES 45
+static _Atomic uint32_t moved_at[MOVED];
+static _Atomic uint32_t *moved_slot(uint64_t key) { return &moved_at[(key * 0x9E3779B97F4A7C15ull) >> 50]; }
+
+bool mvec_moved_lately(void) {
+    uint32_t at = atomic_load_explicit(moved_slot(draw_key(&tq.in.h)), memory_order_relaxed);
+    return at && (uint32_t)cur_frame - at < MOVED_FRAMES;
+}
+
 uint32_t mvec_draw_commit(void) {
     // (the history of both frames is read by this frame's draws: kept until their submission is done)
     uint64_t sq = vk_pending_seq();
@@ -735,8 +753,7 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
     MvecRec *r = &s->rec[s->nrec];
     memset(r, 0, sizeof *r);
     const ShaderInfo *vi = d->h.vi;
-    uint64_t key = mix(mix(d->h.pkey, d->h.iaddr), ((uint64_t)d->h.count << 32) | d->h.first);
-    key = mix(mix(key, (uint32_t)d->h.base_vertex), d->h.skey);
+    uint64_t key = draw_key(&d->h);
     uint64_t key2 = mix(mix(d->h.pkey, ~0ull), d->h.skey);
     uint64_t used_before = s->used;
     const MvecInst *inst0 = NULL;  // (the first instanced stream copied)
@@ -849,6 +866,7 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
         pc[15 + sl] = (p->cb_size[j] + 15) / 16;
     }
     pc[0] = 1;
+    atomic_store_explicit(moved_slot(key), (uint32_t)s->frame, memory_order_relaxed);
     mstat.motion++;
     return;
 full:

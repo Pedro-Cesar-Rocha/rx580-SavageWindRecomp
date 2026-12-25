@@ -262,8 +262,14 @@ Don't combine it with the NVIDIA app's or your driver's own frame generation.
 
 ### Why does TAA cost so much?
 
-It uses the same motion vectors as FSR 3, so it has the same cost, with the same redesign planned
-([#654](https://github.com/Revivedx/SavageWindRecomp/issues/654)).
+In this fork it no longer does: only what moves writes motion vectors, and the filter is one light pass. On an RX 580 at
+2560x1440 it costs about 0.75 ms a frame more than SMAA (93 against 100 fps; it was 80). FSR 3 still takes the full
+vectors, with the redesign planned upstream ([#654](https://github.com/Revivedx/SavageWindRecomp/issues/654)).
+
+### TAA looks too soft, or thin edges still shimmer
+
+Video > Rendering > **TAA strength**, with TAA on (`taa_strength` in `savagewind.ini`, 10 to 100; 60 by default). Lower keeps
+less of the past frames: sharper, with more shimmer. Higher is steadier and softer. The speed is the same at any value.
 
 ### Which GPU does it use? Can I choose?
 

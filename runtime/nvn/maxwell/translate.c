@@ -2521,7 +2521,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     // motion vectors (key->mvec, key->mvec_rt): see shader.h
     bool mvec = stage == STAGE_VERTEX && key && key->mvec && !dbg;
     bool rt_cap = stage == STAGE_VERTEX && key && key->rt_cap && !dbg;
-    int mvec_rt = stage == STAGE_FRAGMENT && key && !dbg ? (key->mvec_rt & 0x3F) - 1 : -1;
+    int mvec_rt = stage == STAGE_FRAGMENT && key && !dbg ? (key->mvec_rt & 0x1F) - 1 : -1;
     bool mvec_mask = mvec_rt >= 0 && (key->mvec_rt & 0x80);  // (the reactive mask: no vector, no mv_cur / mv_prev)
     bool mvec_still = mvec_rt >= 0 && !mvec_mask && (key->mvec_rt & 0x40);  // (zero: no mv_cur / mv_prev either)
     if (mvec) {
@@ -2875,7 +2875,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "  mv_out = vec4(0.0f);\n");
         } else if (mvec_rt >= 0) {  // NDC from the previous frame's position to this one's (both after the y flip)
             // (mv_prev all zero: a draw that stood still or has no match, mflag 0: zero, the camera's motion, mvec_fill)
-            sp(&s, "  mv_out = mv_prev.w == 0.0f ? vec4(0.0f) : vec4(mv_cur.xy / mv_cur.w - mv_prev.xy / mv_prev.w, 0.0f, 1.0f);\n");
+            // (0x20: .a its depth, as 1 - depth: a half float is finest near 0, the far end)
+            sp(&s, "  mv_out = mv_prev.w == 0.0f ? vec4(0.0f) : vec4(mv_cur.xy / mv_cur.w - mv_prev.xy / mv_prev.w, 0.0f, %s);\n",
+               key->mvec_rt & 0x20 ? "1.0f - gl_FragCoord.z" : "1.0f");
         }
     }
     sp(&s, "}\n");

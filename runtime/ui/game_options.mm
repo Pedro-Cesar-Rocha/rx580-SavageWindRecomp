@@ -948,6 +948,20 @@ void build_items(void) {
         return rt_temporal_upscaler() ? tr("The upscaler already smooths edges, so this is off.")
                                 : tr("Smooths jagged edges. Best at a lower resolution.");
     };
+    // TAA's strength (vulkan/taa_strength.h): without TAA the row has one value, Off, greyed; the strength stays stored
+    v.push_back(choice(P_VIDEO_ADV, "TAA strength", "How much of the past frames TAA blends in. Lower: sharper. Higher: steadier edges. The speed is the same.",
+                       [](const Item &) { return rt_antialias() == AA_TAA && !rt_temporal_upscaler() ? 10 : 1; },
+                       [](const Item &, int x) {
+                           static std::string s;
+                           s = rt_antialias() == AA_TAA && !rt_temporal_upscaler() ? pct((x + 1) * 10) : std::string(tr("Off"));
+                           return s.c_str();
+                       },
+                       [](const Item &) { return rt_antialias() == AA_TAA && !rt_temporal_upscaler() ? g_settings.taa_strength - 1 : 0; },
+                       [](const Item &, int x) {
+                           if (rt_antialias() == AA_TAA && !rt_temporal_upscaler()) g_settings.taa_strength = x + 1;
+                       }, TAA_STRENGTH_DEFAULT - 1));
+    v.back().value_off = [](const Item &, int) { return rt_antialias() != AA_TAA || rt_temporal_upscaler(); };
+    v.back().reset = [](const Item &) { g_settings.taa_strength = TAA_STRENGTH_DEFAULT; };  // (also without TAA)
 #endif
     v.push_back(choice(P_VIDEO_ADV, "Upscaler", "Off: full resolution. AMD FSR 1: renders smaller, then upscales.",
                        [](const Item &) { return N(k_ups_value); }, ups_label,

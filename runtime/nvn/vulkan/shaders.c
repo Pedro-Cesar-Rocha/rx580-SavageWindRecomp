@@ -1016,7 +1016,8 @@ static const char taa_instability[] =
         "  imageStore(hist_i, p, h);\n"
         "  imageStore(instab_i, p, vec4(instab));\n"
         "}\n";
-// The light TAA (exec.c mvec_taa, the default; SAVAGEWIND_TAA=full: the seven passes above): one pass. The vector of
+// The light TAA as a compute pass (exec.c mvec_taa, SAVAGEWIND_TAA=lite; the default since is its fragment version,
+// taa_fast.frag; SAVAGEWIND_TAA=full: the seven passes above): one pass. The vector of
 // the nearest surface among the pixel and its 4 diagonal neighbours (edges move with what is in front); the history
 // there (Catmull-Rom, 5 bilinear taps), clipped in YCoCg to the 3x3's mean +- 1.5 standard deviations (0.9 with
 // motion) and its extremes; the new sample a Lanczos 2 of the 3x3 at their jittered distances, deringed to the 3x3.
@@ -1500,6 +1501,100 @@ static const char *builtin_src(const char *name, int *stage) {
                "  if (m.a < 0.75 && ((int(gl_FragCoord.x + gl_FragCoord.y) >> 3) & 1) != 0) c = mix(c, vec3(l * 0.6), 0.65);\n"
                "  c = mix(c, vec3(1.0, 0.25, 1.0), clamp(m.z * 4.0, 0.0, 1.0) * 0.8);\n"
                "  o = vec4(c, s.a);\n"
+               "}\n";
+    }
+    // The light TAA as a fragment pass (exec.c mvec_taa, the default): taa_lite's filter made for the memory a GPU like the
+    // RX 580 has little of. It takes the motion target itself (t1: the draws' own vectors, alpha 1 where written) and
+    // makes the camera's vector for the one pixel it needs (mvec_fill.frag's arithmetic), so the whole-image mvec_fill
+    // pass is not run for it; it draws into colour targets, which stay compressed (a storage image does not), and what
+    // the rest of the frame reads (o1) is in the scene's own format, half the history's (o0, RGBA16F) size. A pixel
+    // that did not move takes its history with one fetch instead of five.
+    // m: mvec_reprojection's; a: y flip (-1 / 1), depth range [-1, 1] (0 / 1), the vectors' jitter (NDC); b: the new
+    // image's least share on a still pixel, in fast motion, the clipping box's half size in standard deviations on a
+    // still pixel, in motion (the four of Video > TAA strength); wx, wy: the 3x3's weights by column and row (a
+    // Lanczos 2 at their distances from the jittered sample), wx.w: 1 when the history is last frame's, wy.w: 1 when a
+    // vector's .a is 1 - the depth it was drawn at (exec.c mvec_lean): it holds only where the scene still has that depth
+    if (!strcmp(name, "taa_fast.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D color_t;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D vec_t;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D depth_t;\n"
+               "layout(set = 0, binding = 3) uniform sampler2D hist_t;\n"
+               "layout(push_constant) uniform P { layout(row_major) mat4 m; vec4 a; vec4 b; vec4 wx; vec4 wy; } pc;\n"
+               "layout(location = 0) out vec4 hist_o;\n"
+               "layout(location = 1) out vec4 o;\n"
+               "vec3 ycocg(vec3 c) { return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b); }\n"
+               "vec3 rgb(vec3 y) { return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z); }\n"
+               "vec4 history(vec2 sp, vec2 px) {\n"
+               "  vec2 tc = floor(sp - 0.5) + 0.5, f = sp - tc;\n"
+               "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+               "  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+               "  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+               "  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+               "  vec2 w12 = w1 + w2;\n"
+               "  vec2 t0 = (tc - 1.0) * px, t3 = (tc + 2.0) * px, t12 = (tc + w2 / w12) * px;\n"
+               "  float a = w12.x * w0.y, b = w0.x * w12.y, c = w12.x * w12.y, d = w3.x * w12.y, e = w12.x * w3.y;\n"
+               "  vec4 s = textureLod(hist_t, vec2(t12.x, t0.y), 0.0) * a + textureLod(hist_t, vec2(t0.x, t12.y), 0.0) * b +\n"
+               "           textureLod(hist_t, t12, 0.0) * c + textureLod(hist_t, vec2(t3.x, t12.y), 0.0) * d +\n"
+               "           textureLod(hist_t, vec2(t12.x, t3.y), 0.0) * e;\n"
+               "  return s / (a + b + c + d + e);\n"
+               "}\n"
+               "void main() {\n"
+               "  ivec2 p = ivec2(gl_FragCoord.xy), sz = textureSize(color_t, 0), last = sz - 1;\n"
+               "  vec2 size = vec2(sz), px = 1.0 / size;\n"
+               // the nearest surface of the pixel and its 4 diagonal neighbours: edges move with what is in front
+               "  float dn = texelFetch(depth_t, p, 0).r;\n"
+               "  ivec2 pn = p;\n"
+               "  for (int i = 0; i < 4; i++) {\n"
+               "    ivec2 q = clamp(p + ivec2((i & 1) * 2 - 1, (i >> 1) * 2 - 1), ivec2(0), last);\n"
+               "    float d = texelFetch(depth_t, q, 0).r;\n"
+               "    if (d < dn) { dn = d; pn = q; }\n"
+               "  }\n"
+               "  vec4 v = texelFetch(vec_t, pn, 0);\n"
+               "  vec2 ndc = v.xy;\n"
+               "  float zi = 1.0 - dn;\n"
+               "  bool own = pc.wy.w > 0.5 ? v.a > 0.0 && abs(v.a - zi) <= 0.004 * zi + 2e-7 : v.a > 0.5;\n"
+               "  if (!own) {\n"
+               "    vec2 fb = (vec2(pn) + 0.5) * px * 2.0 - 1.0;\n"
+               "    vec4 q = pc.m * vec4(fb.x, -fb.y * pc.a.x, pc.a.y != 0.0 ? dn * 2.0 - 1.0 : dn, 1.0);\n"
+               "    ndc = vec2(fb.x, -fb.y) - vec2(q.x, q.y * pc.a.x) / q.w;\n"
+               "  }\n"
+               "  ndc -= vec2(pc.a.z, pc.a.w * pc.a.x);\n"
+               "  vec2 mv = vec2(-0.5 * ndc.x, 0.5 * ndc.y);\n"
+               "  vec4 c4 = texelFetch(color_t, p, 0);\n"
+               "  vec3 up = vec3(0.0), mu = vec3(0.0), m2 = vec3(0.0), lo = vec3(65504.0), hi = vec3(-65504.0);\n"
+               "  for (int y = 0; y < 3; y++)\n"
+               "    for (int x = 0; x < 3; x++) {\n"
+               "      vec3 s = x == 1 && y == 1 ? c4.rgb : texelFetch(color_t, clamp(p + ivec2(x, y) - 1, ivec2(0), last), 0).rgb;\n"
+               "      s = ycocg(max(s, vec3(0.0)));\n"
+               "      up += s * (pc.wx[x] * pc.wy[y]);\n"
+               "      mu += s; m2 += s * s;\n"
+               "      lo = min(lo, s); hi = max(hi, s);\n"
+               "    }\n"
+               "  mu *= 1.0 / 9.0;\n"
+               "  vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)));\n"
+               "  vec3 res = clamp(up, lo, hi);\n"
+               "  float cnt = 1.0;\n"
+               "  vec2 ruv = (vec2(p) + 0.5) * px + mv;\n"
+               "  if (pc.wx.w > 0.5 && all(greaterThanEqual(ruv, vec2(0.0))) && all(lessThanEqual(ruv, vec2(1.0)))) {\n"
+               "    vec2 mp = abs(mv * size);\n"
+               "    vec4 h = max(mp.x, mp.y) < 0.02 ? texelFetch(hist_t, p, 0) : history(ruv * size, px);\n"
+               "    vec3 hc = ycocg(max(h.rgb, vec3(0.0)));\n"
+               "    float prevn = clamp(h.a, 0.0, 1.0) * 32.0, vel = length(mv * vec2(3840.0, 2160.0));\n"
+               "    float g = mix(pc.b.z, pc.b.w, clamp(vel / 8.0, 0.0, 1.0));\n"
+               "    vec3 bmin = max(mu - g * sigma, lo), bmax = min(mu + g * sigma, hi);\n"
+               "    vec3 ctr = 0.5 * (bmin + bmax), ext = 0.5 * (bmax - bmin) + 1e-5, dl = hc - ctr, u3 = abs(dl / ext);\n"
+               "    float mx = max(u3.x, max(u3.y, u3.z));\n"
+               "    if (mx > 1.0) hc = ctr + dl / mx;\n"
+               "    float alpha = max(1.0 / (prevn + 1.0), mix(pc.b.x, pc.b.y, clamp(vel / 16.0, 0.0, 1.0)));\n"
+               "    alpha = max(alpha, 0.5 * clamp(v.z, 0.0, 1.0));\n"
+               "    res = mix(hc, res, alpha);\n"
+               "    cnt = min(prevn + 1.0, 32.0);\n"
+               "  }\n"
+               "  vec3 c = max(rgb(res), vec3(0.0));\n"
+               "  hist_o = vec4(c, cnt / 32.0);\n"
+               "  o = vec4(c, c4.a);\n"
                "}\n";
     }
     // Motion vectors for the pixels no draw gave one (exec.c mvec_fill): t0 the object vectors (begin_pass's motion

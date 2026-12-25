@@ -56,7 +56,8 @@ typedef struct {
                             // mv_prev: the NDC distance from the previous position; with 0x80: the reactive mask instead
                             // (.z: how much this blended effect covers the pixel, its alpha; no vector); with 0x40: zero
                             // (the camera's motion: what a scene draw writes until its motion program is built,
-                            // exec.c draw_) (in the padding: the key's size and layout are unchanged)
+                            // exec.c draw_) (in the padding: the key's size and layout are unchanged); with 0x20: the
+                            // vector's .a is 1 - the pixel's depth in place of 1 (exec.c mvec_lean)
     uint32_t vs_out_mask;   // fragment: varyings the vertex shader provides
     uint8_t glsl;           // emit Vulkan GLSL (see the contract above) instead of MSL
     uint8_t point_size;     // vertex, GLSL: the draw is a point list; a shader that writes no point size writes 1.0

@@ -1144,6 +1144,16 @@ test-mvec-match: $(B)/test_mvec_match
 
 .PHONY: test-mvec-match
 
+# Video > TAA strength: the default is the TAA before the option, each step keeps more of the past frames
+$(B)/test_taa_strength: tests/test_taa_strength.c runtime/nvn/vulkan/taa_strength.h runtime/settings.h
+	@mkdir -p $(B)
+	$(CC) -O1 -Wall -Wextra -Werror -o $@ $< -lm
+
+test-taa-strength: $(B)/test_taa_strength
+	$(B)/test_taa_strength
+
+.PHONY: test-taa-strength
+
 # Draw distance (runtime/draw_distance.c): Original keeps the game's numbers, the levels above reach further (#1556).
 $(B)/test_draw_distance: tests/test_draw_distance.c runtime/draw_distance.c runtime/game_sites.h runtime/settings.h
 	@mkdir -p $(B)

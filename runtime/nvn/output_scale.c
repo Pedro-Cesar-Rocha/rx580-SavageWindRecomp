@@ -28,6 +28,7 @@
 #include "../ui/menu.h"
 #include "../window_size.h"  // (winsize_refresh_rate: the display's rate, the dynamic resolution's default target)
 #include "output_scale.h"
+#include "vulkan/taa_strength.h"
 
 #ifndef SW_METAL
 extern bool vk_dlssg_available(void);
@@ -861,6 +862,41 @@ bool rt_jitter_on(void) {
 static uint32_t jitter_phases = 8;
 void rt_jitter_set_phases(uint32_t n) { __atomic_store_n(&jitter_phases, n ? n : 8, __ATOMIC_RELAXED); }
 
+// Video > TAA strength, 0.1 .. 1 (vulkan/taa_strength.h). Test override: SAVAGEWIND_TAA_STRENGTH_AT=<frame>:<10-100>,...
+// from that presented frame on (same-view A/B in one run).
+uint64_t renderer_present_count(void);
+static int taa_strength_test(void) {  // (percent; 0: none)
+    static _Atomic int n = -1;
+    static unsigned long long at[16];
+    static int v[16];
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (atomic_load(&n) < 0) {  // (asked by the game's thread and the renderer's)
+        pthread_mutex_lock(&mu);
+        if (atomic_load(&n) < 0) {
+            int k = 0;
+            for (const char *e = getenv("SAVAGEWIND_TAA_STRENGTH_AT"); e && *e && k < 16; k++) {
+                if (sscanf(e, "%llu:%d", &at[k], &v[k]) != 2) break;
+                e = strchr(e, ',');
+                if (e) e++;
+            }
+            atomic_store(&n, k);
+        }
+        pthread_mutex_unlock(&mu);
+    }
+    int k = atomic_load(&n), r = 0;
+    uint64_t frame = k ? renderer_present_count() : 0;
+    for (int i = 0; i < k; i++)
+        if (frame >= at[i]) r = v[i];
+    return r;
+}
+float rt_taa_strength(void) {
+    int test = taa_strength_test();
+    float s = test > 0 ? (float)test / 100.0f : (float)g_settings.taa_strength / 10.0f;
+    return s < 0.1f ? 0.1f : s > 1 ? 1 : s;
+}
+// The jitter's share of its half a pixel each way: all of it but under TAA at a low strength (the upscalers need it whole)
+float rt_jitter_scale(void) { return rt_fsr3() || rt_dlss() || rt_xess() ? 1.0f : taa_strength_jitter(rt_taa_strength()); }
+
 // Video > Anti-aliasing (settings.h AA_*). Test override: SAVAGEWIND_AA_AT=<frame>:<off|smaa|taa>,... from that
 // presented frame on (same-view A/B in one run).
 uint64_t renderer_present_count(void);
@@ -920,8 +956,9 @@ void rt_persp_offset(uint64_t proj, uint32_t *x, uint32_t *y) {
     if (nf[1] > 10001 && rt_jitter_on() && w && h) {
         uint32_t n = __atomic_load_n(&jitter_phases, __ATOMIC_RELAXED);
         uint32_t i = (uint32_t)(framepace_shown_frame() % n) + 1;  // (from 1: Halton's 0 is 0)
-        ox += (halton(i, 2) - 0.5f) / (float)w;
-        oy += (halton(i, 3) - 0.5f) / (float)h;  // (the projection gets twice the offset: NDC is 2 wide)
+        float k = rt_jitter_scale();
+        ox += k * (halton(i, 2) - 0.5f) / (float)w;
+        oy += k * (halton(i, 3) - 0.5f) / (float)h;  // (the projection gets twice the offset: NDC is 2 wide)
     }
     memcpy(x, &ox, 4), memcpy(y, &oy, 4);
 }
